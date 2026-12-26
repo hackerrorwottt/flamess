@@ -46,7 +46,7 @@ def test_agent_search_find_supports_null_role_freshness_and_returns_exact_schema
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://api.tavily.com/search"
         body = json.loads(request.content.decode())
-        assert body["max_results"] == 10
+        assert body["max_results"] == 15
         assert "time_range" not in body
         return httpx.Response(
             200,

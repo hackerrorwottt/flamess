@@ -8,19 +8,19 @@ import re
 from app.ranker import is_official_docs_url
 
 LISTICLE_RE = re.compile(
-    r"\b(top\s+\d+|best\s+\d+|\d+\s+best|ultimate\s+list|you\s+must\s+try)\b",
+    r"\b(top\s+\d+|best\s+\d+|\d+\s+best|ultimate\s+list|you\s+must\s+try|top\s+(?:job\s+)?queues|best\s+(?:job\s+)?queues|top\s+picks|buyer['’]?s\s+guide|queues\s+reviewed)\b",
     re.IGNORECASE,
 )
 AFFILIATE_DISCLOSURE_RE = re.compile(
-    r"\b(affiliate\s+links?|earn\s+a\s+commission|paid\s+partnership|sponsored\s+post|affiliate\s+disclosure)\b",
+    r"\b(affiliate\s+links?|earn\s+a\s+commission|we\s+(?:may\s+)?earn|referral\s+links?|paid\s+partnership|sponsored\s+(?:post|content)|affiliate\s+disclosure|partner\s+links?)\b",
     re.IGNORECASE,
 )
 AFFILIATE_URL_RE = re.compile(
-    r"([?&](?:tag|aff_id|affiliate|partner)=|amzn\.to/|shareasale\.com|impact\.com|rstyle\.me)",
+    r"([?&](?:tag|aff_id|affiliate|partner|ref)=|amzn\.to/|shareasale\.com|impact\.com|rstyle\.me)",
     re.IGNORECASE,
 )
 ORIGINAL_EVIDENCE_RE = re.compile(
-    r"\b(we\s+benchmarked|we\s+measured|i\s+benchmarked|i\s+tested|our\s+benchmarks?|in\s+production|measured\s+latency|throughput|postmortem)\b",
+    r"\b(we\s+benchmarked|we\s+measured|we\s+tested|i\s+benchmarked|i\s+measured|i\s+tested|our\s+benchmarks?|benchmark\s+results?|in\s+production|measured\s+latency|p95|p99|throughput|real\s+workload|single\s+(?:node|server|machine)|postmortem)\b",
     re.IGNORECASE,
 )
 
@@ -36,7 +36,7 @@ class SourceQuality:
     reasons: list[str]
 
 
-def _word_shingles(text: str, size: int = 5) -> set[tuple[str, ...]]:
+def _word_shingles(text: str, size: int = 4) -> set[tuple[str, ...]]:
     words = re.findall(r"[a-z0-9]+", text.lower())
     if len(words) < size:
         return set()
@@ -46,7 +46,7 @@ def _word_shingles(text: str, size: int = 5) -> set[tuple[str, ...]]:
 def _has_near_duplicate_sibling(text: str, sibling_texts: list[str]) -> bool:
     """Detect syndicated or copied boilerplate shared across sibling results."""
     mine = _word_shingles(text)
-    if len(mine) < 5:
+    if len(mine) < 4:
         return False
     for other in sibling_texts:
         if other.strip() == text.strip():
@@ -55,7 +55,7 @@ def _has_near_duplicate_sibling(text: str, sibling_texts: list[str]) -> bool:
         if not theirs:
             continue
         overlap = len(mine & theirs) / min(len(mine), len(theirs))
-        if overlap >= 0.45:
+        if overlap >= 0.35:
             return True
     return False
 

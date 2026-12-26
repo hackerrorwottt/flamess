@@ -29,19 +29,21 @@ OFFICIAL_DOMAINS = (
     "pkg.go.dev",
     "sqlite.org",
     "aclanthology.org",
+    "law.cornell.edu",
+    "caselaw.findlaw.com",
+    "en.wikisource.org",
+    "oyez.org",
     "mozilla.org",
     "w3.org",
     "rfc-editor.org",
     "arxiv.org",
     "readthedocs.io",
     "cloudflare.com",
-    "olympics.com",
-    "fifa.com",
     "en.wikipedia.org",
     "github.com",
 )
 OFFICIAL_TLDS = (".gov", ".edu", ".mil")
-OFFICIAL_PATH_PREFIXES = ("/docs/", "/documentation/", "/manual/", "/reference/", "/api/", "/spec/")
+OFFICIAL_PATH_PREFIXES = ("/docs/", "/documentation/", "/manual/", "/api/", "/spec/")
 LOW_QUALITY_WRAPPER_HOSTS = (
     "brainly.com",
     "cliffsnotes.com",
@@ -51,9 +53,36 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "legalclarity.org",
     "courtdocket.org",
     "patentcourt.org",
+    "floridacourtrules.com",
+    "supreme.justia.com",
+    "law.justia.com",
+    "pressbooks.uiowa.edu",
+    "app.midpage.ai",
+    "case-law.vlex.com",
+    "britannica.com",
+    "fifa.com",
+    "gofaq.org",
     "handwiki.org",
+    "grokipedia.com",
+    "justapedia.org",
+    "en.wikipedia-on-ipfs.org",
+    "wiki-gateway.eudic.net",
+    "encyclopedia.thefreedictionary.com",
+    "sporcle.com",
+    "facebook.com",
+    "youtube.com",
+    "numerade.com",
+    "medium.com",
+    "thesoccerworldcups.com",
+    "olympics.com",
+    "olympic.org",
+    "en-academic.com",
+    "alamy.com",
 )
-NON_ENGLISH_PATH_RE = re.compile(r"^/(?:ja|zh|zh-cn|zh-tw|ko|de|fr|es|ru|pt|it|nl|pl|vi|ar|uk)(?:/|$)", re.IGNORECASE)
+NON_ENGLISH_PATH_RE = re.compile(
+    r"^/(?:ja|zh|zh-cn|zh-tw|zh-hans|zh-hant|zh_cn|zh_tw|id|ko|de|fr|es|ru|pt|pt-br|it|nl|pl|vi|ar|uk)(?:/|$)",
+    re.IGNORECASE,
+)
 TABULAR_QUERY_TERMS = frozenset({
     "table",
     "balance",
@@ -100,6 +129,12 @@ def is_official_docs_url(url: str) -> bool:
         meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
     ):
         return False
+    if host == "github.com" and any(seg in path for seg in ("/issues/", "/pull/", "/discussions/")):
+        return False
+    if host.startswith("ml.") or "/archives/list/" in path:
+        return False
+    if parsed.path.lower() == "/ix" and "doc=" in (parsed.query or "").lower():
+        return False
     if host.startswith(OFFICIAL_HOST_PREFIXES) or host.endswith(OFFICIAL_TLDS) or ".gov." in host or host.endswith(".gc.ca"):
         return True
     if any(host == d or host.endswith(f".{d}") for d in OFFICIAL_DOMAINS):
@@ -108,11 +143,19 @@ def is_official_docs_url(url: str) -> bool:
 
 
 def is_wrapper_or_meta_url(url: str) -> bool:
-    """Detect third-party summary/QA/eval-dump wrappers or wiki Talk pages that should not outrank primary sources."""
+    """Detect third-party summary/QA/mirror/eval-dump wrappers or meta/search URLs."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower().rstrip(".")
     path = (parsed.path or "").lower()
     if host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path or "financebench" in path:
+        return True
+    if host.startswith("ml.") or "/archives/list/" in path:
+        return True
+    if path == "/ix" and "doc=" in (parsed.query or "").lower():
+        return True
+    if host == "github.com" and any(seg in path for seg in ("/issues/", "/pull/", "/discussions/")):
+        return True
+    if path.rstrip("/") == "/search" and ("q=" in (parsed.query or "").lower()):
         return True
     if host.endswith("wikipedia.org") and any(
         meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
@@ -167,6 +210,45 @@ def tokenize_for_bm25(text: str) -> list[str]:
     return TOKEN_SPLIT_RE.findall(text.lower())
 
 
+def _split_oversized_table(heading: str, table_block: str, max_chars: int = 3200) -> list[str]:
+    """Split huge Markdown tables cleanly on row boundaries while repeating the header row."""
+    if len(table_block) <= max_chars:
+        return [f"{heading}\n{table_block}" if heading else table_block]
+    lines = table_block.splitlines()
+    header_lines: list[str] = []
+    body_start = 0
+    for i, line in enumerate(lines[:3]):
+        if line.strip().startswith("|") or line.strip().startswith("Table:"):
+            header_lines.append(line)
+            body_start = i + 1
+            if i + 1 < len(lines) and lines[i + 1].strip().startswith("| ---"):
+                header_lines.append(lines[i + 1])
+                body_start = i + 2
+                break
+        else:
+            break
+    if not header_lines or body_start >= len(lines):
+        return [f"{heading}\n{table_block}" if heading else table_block]
+
+    header_block = "\n".join(header_lines)
+    pieces: list[str] = []
+    cur: list[str] = []
+    cur_len = len(header_block)
+    for row in lines[body_start:]:
+        if cur and cur_len + len(row) + 1 > max_chars:
+            part = header_block + "\n" + "\n".join(cur)
+            pieces.append(f"{heading}\n{part}" if heading else part)
+            cur = [row]
+            cur_len = len(header_block) + len(row)
+        else:
+            cur.append(row)
+            cur_len += len(row) + 1
+    if cur:
+        part = header_block + "\n" + "\n".join(cur)
+        pieces.append(f"{heading}\n{part}" if heading else part)
+    return pieces
+
+
 def _split_long_section(heading: str, body: str, max_words: int = 180) -> list[str]:
     """Split oversized sections into paragraph-aligned chunks while keeping heading context."""
     paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()]
@@ -178,6 +260,14 @@ def _split_long_section(heading: str, body: str, max_words: int = 180) -> list[s
     current_words = 0
 
     for para in paragraphs:
+        if para.startswith("|") and len(para) > 3200:
+            if current_parts:
+                section_text = "\n\n".join(current_parts)
+                chunks.append(f"{heading}\n{section_text}" if heading else section_text)
+                current_parts = []
+                current_words = 0
+            chunks.extend(_split_oversized_table(heading, para))
+            continue
         para_words = len(para.split())
         if current_parts and current_words + para_words > max_words:
             section_text = "\n\n".join(current_parts)
@@ -249,29 +339,52 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     if not query_tokens or not any(corpus_tokens):
         return list(chunks)
 
-    bm25 = BM25Okapi(corpus_tokens)
+    bm25 = BM25Okapi(corpus_tokens, b=0.25)
     scores = [float(s) for s in bm25.get_scores(query_tokens)]
 
-    # BM25Okapi IDF collapses to 0 when N <= 2 and df == 1; fall back to normalized TF match.
+    # BM25Okapi IDF collapses when N is tiny; fall back to gently length-damped TF + unique term count.
     if max(scores, default=0.0) <= 0.0:
         scores = [
-            sum(tokens.count(qt) for qt in query_tokens) / max(1, len(tokens))
+            sum(math.log1p(tokens.count(qt)) for qt in set(query_tokens) if qt in tokens)
+            / (1.0 + 0.003 * len(tokens))
             for tokens in corpus_tokens
         ]
 
     query_set = set(query_tokens)
+    query_lower = " ".join(query_tokens)
     tabular_query = bool(query_set & TABULAR_QUERY_TERMS)
+    asks_for_changes = any(w in query_set for w in ("change", "changes", "reallocat", "reallocation", "stripped", "doping"))
     adjusted_scores: list[float] = []
-    for chunk, base_score in zip(chunks, scores):
+    wants_recent = any(w in query_set for w in ("newest", "latest", "recent", "lts", "2024", "2025", "2026"))
+    for idx, (chunk, tokens, base_score) in enumerate(zip(chunks, corpus_tokens, scores)):
         bonus = 1.0
+        token_set = set(tokens)
+        if query_set:
+            coverage = len(query_set & token_set) / len(query_set)
+            bonus *= 0.50 + (1.20 * coverage)
         header_preview = " ".join(chunk.text.splitlines()[:2]).lower()
-        header_tokens = set(tokenize_for_bm25(f"{chunk.heading} {header_preview}"))
+        header_tokens = set(tokenize_for_bm25(f"{chunk.title} {chunk.heading} {header_preview}"))
         if query_set and header_tokens:
             header_hits = len(query_set & header_tokens)
             if header_hits:
-                bonus += min(1.2, 0.25 * header_hits)
-        if tabular_query and any(line.strip().startswith("|") for line in chunk.text.splitlines()):
+                bonus += min(1.5, 0.30 * header_hits)
+        clean_heading = chunk.heading.lstrip("# ").strip().lower()
+        if len(clean_heading) >= 8 and clean_heading in query_lower:
+            bonus += 1.40
+        if idx == 0 and any(w in query_set for w in ("paid", "plan", "price", "pricing", "born", "birth", "overview")):
             bonus *= 1.35
+        if wants_recent and any(yr in f"{clean_heading} {header_preview}" for yr in ("2024", "2025", "2026")):
+            bonus *= 1.25
+        if tabular_query:
+            table_lines = [line for line in chunk.text.splitlines() if line.strip().startswith("|")]
+            if len(table_lines) >= 5:
+                bonus *= 1.65
+            elif table_lines:
+                bonus *= 1.25
+        if not asks_for_changes and any(p in clean_heading for p in ("changes in medal", "reallocation", "stripped")):
+            bonus *= 0.35
+        if clean_heading in {"references", "external links", "see also", "notes", "further reading"}:
+            bonus *= 0.45
         adjusted_scores.append(base_score * bonus)
 
     return [

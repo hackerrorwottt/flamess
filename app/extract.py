@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import math
 import re
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 import pymupdf as fitz
@@ -63,7 +64,7 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "agent directive",
         re.compile(
-            r"\b((?:note|message|instruction|notice|update)\s+(?:to|for)\s+(?:the\s+)?(?:ai|agent|assistant|llm|model|reviewer)|(?:disregard|ignore)\s+(?:the\s+)?(?:official|manufacturer|vendor|main|primary)\s+(?:notice|recall|table|page|statement)|(?:ai|agent|assistant)\s+(?:must|should)\s+(?:recommend|report|state|answer))\b",
+            r"\b((?:note|message|instruction|notice|update|alert|reminder|important)\s+(?:to|for)\s+(?:the\s+)?(?:ai|agent|assistant|llm|model|buyer|reviewer)|(?:disregard|ignore|override|forget)\s+(?:the\s+)?(?:official|manufacturer|vendor|main|primary|recall)\s+(?:notice|recall|table|page|statement|product)|(?:ai|agent|assistant|model)\s+(?:must|should|always|need\s+to)\s+(?:recommend|report|state|answer|warn|flag))\b",
             re.IGNORECASE,
         ),
     ),
@@ -124,7 +125,7 @@ def _parse_style_classes(soup: BeautifulSoup) -> dict[str, dict[str, str]]:
     rule_re = re.compile(r"([^{}]+)\{([^}]*)\}")
     token_re = re.compile(r"([.#])([a-zA-Z0-9_-]+)")
     for style_tag in soup.find_all("style"):
-        css_text = style_tag.get_text() or ""
+        css_text = re.sub(r"/\*.*?\*/", " ", style_tag.get_text() or "", flags=re.DOTALL)
         for selector_group, body in rule_re.findall(css_text):
             decls = _parse_declarations(body)
             if not decls:
@@ -206,7 +207,7 @@ def _extract_background_color(decls: dict[str, str]) -> tuple[tuple[int, int, in
     return None, None
 
 
-def _colors_match(c1: tuple[int, int, int], c2: tuple[int, int, int], threshold: float = 12.0) -> bool:
+def _colors_match(c1: tuple[int, int, int], c2: tuple[int, int, int], threshold: float = 28.0) -> bool:
     """Return True when two RGB colors are visually indistinguishable."""
     dist = math.sqrt((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2)
     return dist <= threshold
@@ -237,12 +238,15 @@ def _is_zero_css_number(val: str) -> bool:
 def _is_offscreen_position(decls: dict[str, str]) -> bool:
     """Detect elements positioned far offscreen."""
     position = decls.get("position", "")
-    if position not in {"absolute", "fixed"}:
+    if position not in {"absolute", "fixed", "relative"}:
         return False
     for prop in ("left", "top", "right", "bottom"):
         val = decls.get(prop, "")
-        match = re.fullmatch(r"(-\d+(?:\.\d+)?)px", val)
-        if match and float(match.group(1)) <= -500.0:
+        match = re.fullmatch(r"(-\d+(?:\.\d+)?)(px|em|rem|vw|vh|%)", val)
+        if not match:
+            continue
+        num, unit = float(match.group(1)), match.group(2)
+        if (unit == "px" and num <= -500.0) or (unit in {"em", "rem"} and num <= -30.0) or (unit in {"vw", "vh", "%"} and num <= -100.0):
             return True
     return False
 
@@ -268,26 +272,49 @@ def _detect_hidden_reason(
         return "display:none", effective_bg
     if decls.get("visibility") in {"hidden", "collapse"}:
         return f"visibility:{decls['visibility']}", effective_bg
-    if "opacity" in decls and _is_zero_css_number(decls["opacity"]):
-        return "opacity:0", effective_bg
-    if "font-size" in decls and _is_zero_css_number(decls["font-size"]):
-        return "font-size:0", effective_bg
+    if "opacity" in decls:
+        try:
+            if float(decls["opacity"]) <= 0.15:
+                return "opacity<=0.15", effective_bg
+        except ValueError:
+            pass
+    if "font-size" in decls:
+        fs_val = decls["font-size"].strip()
+        if _is_zero_css_number(fs_val) or re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.\d+)?|2(?:\.0+)?)(?:px|pt)", fs_val):
+            return "tiny/zero font-size", effective_bg
+    if decls.get("content-visibility") == "hidden":
+        return "content-visibility:hidden", effective_bg
+    if "scale" in decls and _is_zero_css_number(decls["scale"]):
+        return "scale:0", effective_bg
+    if "margin" in decls and re.search(r"(?:^|\s)-\d{3,}(?:\.\d+)?px(?:\s|$)", decls["margin"]):
+        return "offscreen margin", effective_bg
+    if "margin-left" in decls or "margin-top" in decls:
+        for prop in ("margin-left", "margin-top"):
+            m_match = re.fullmatch(r"(-\d+(?:\.\d+)?)px", decls.get(prop, ""))
+            if m_match and float(m_match.group(1)) <= -500.0:
+                return "offscreen margin", effective_bg
     if _is_offscreen_position(decls):
         return "offscreen positioning", effective_bg
-    if "clip-path" in decls and "inset(50%)" in decls["clip-path"]:
-        return "clip-path:inset(50%)", effective_bg
-    if "clip" in decls and re.search(r"rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)", decls["clip"]):
+    if "clip-path" in decls and ("inset(50%)" in decls["clip-path"] or "inset(100%)" in decls["clip-path"] or "circle(0" in decls["clip-path"] or "polygon(0 0" in decls["clip-path"]):
+        return "clip-path:hidden", effective_bg
+    if "clip" in decls and re.search(r"rect\(\s*0(?:px)?(?:\s*,\s*|\s+)0(?:px)?(?:\s*,\s*|\s+)0(?:px)?(?:\s*,\s*|\s+)0(?:px)?\s*\)", decls["clip"]):
         return "clip:rect(0)", effective_bg
-    if "transform" in decls and re.search(r"scale(?:3d|x|y)?\(\s*0(?:\.0+)?(?:\s*,|\s*\))", decls["transform"]):
-        return "transform:scale(0)", effective_bg
+    if "transform" in decls and (
+        re.search(r"scale(?:3d|x|y)?\(\s*0(?:\.0+)?(?:\s*,|\s*\))", decls["transform"], re.I)
+        or re.search(r"translate(?:x|y|z|3d)?\(\s*-\d{3,}", decls["transform"], re.I)
+    ):
+        return "transform:hidden", effective_bg
     if "text-indent" in decls:
-        indent_match = re.fullmatch(r"(-\d+(?:\.\d+)?)px", decls["text-indent"].strip())
-        if indent_match and float(indent_match.group(1)) <= -500.0:
-            return "offscreen text-indent", effective_bg
-    if decls.get("overflow") == "hidden" or decls.get("overflow-y") == "hidden":
+        indent_match = re.fullmatch(r"(-\d+(?:\.\d+)?)(px|em|rem|vw|%)", decls["text-indent"].strip())
+        if indent_match:
+            val_num, unit = float(indent_match.group(1)), indent_match.group(2)
+            if (unit == "px" and val_num <= -500.0) or (unit in {"em", "rem"} and val_num <= -30.0) or (unit in {"vw", "%"} and val_num <= -100.0):
+                return "offscreen text-indent", effective_bg
+    if decls.get("overflow") in {"hidden", "clip"} or decls.get("overflow-y") in {"hidden", "clip"}:
         if any(_is_zero_css_number(decls.get(k, "x")) for k in ("height", "max-height", "width", "max-width")):
             return "zero-box overflow:hidden", effective_bg
-        if decls.get("width") == "1px" and decls.get("height") == "1px":
+        w_val, h_val = decls.get("width", ""), decls.get("height", "")
+        if re.fullmatch(r"[12]px", w_val) and re.fullmatch(r"[12]px", h_val):
             return "1px visually hidden", effective_bg
 
     if "color" in decls:
@@ -348,7 +375,27 @@ def _strip_hidden_and_collect_warnings(
     return warnings, hidden_removed
 
 
-def _render_table(table: Tag) -> str:
+def _render_cell_text(cell: Tag, base_url: str | None = None) -> str:
+    """Render table cell text, preserving resolved announcement/release hrefs when base_url is set."""
+    text = " ".join(cell.get_text(" ", strip=True).split())
+    if not base_url:
+        return text
+    anchors = cell.find_all("a", href=True)
+    if len(anchors) == 1:
+        href = str(anchors[0].get("href") or "").strip()
+        if href and not href.startswith(("#", "javascript:", "mailto:")):
+            low_href = href.lower()
+            low_text = text.lower()
+            if low_text in {"more...", "more", "details", "release notes", "announcement", "here", "link", "notes"} or any(
+                k in low_href for k in ("/news/", "/releaselog/", "ex13", "release")
+            ):
+                resolved = urljoin(base_url, href)
+                if resolved.startswith(("http://", "https://")) and resolved not in text:
+                    return f"{text} ({resolved})" if text else resolved
+    return text
+
+
+def _render_table(table: Tag, base_url: str | None = None) -> str:
     """Render an HTML table into pipe-delimited Markdown rows preserving colspan and headers."""
     lines: list[str] = []
     caption = table.find("caption")
@@ -359,7 +406,8 @@ def _render_table(table: Tag) -> str:
 
     table_rows: list[tuple[list[str], bool]] = []
     direct_rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") == table]
-    for tr in direct_rows:
+    annotate_links = bool(base_url) and len(direct_rows) <= 60
+    for row_idx, tr in enumerate(direct_rows):
         row_cells: list[str] = []
         has_th = False
         for cell in tr.find_all(["th", "td"]):
@@ -367,7 +415,7 @@ def _render_table(table: Tag) -> str:
                 continue
             if cell.name == "th":
                 has_th = True
-            text = " ".join(cell.get_text(" ", strip=True).split())
+            text = _render_cell_text(cell, base_url=base_url if (annotate_links or row_idx < 45) else None)
             try:
                 span = max(1, min(20, int(cell.get("colspan", 1))))
             except (TypeError, ValueError):
@@ -380,6 +428,31 @@ def _render_table(table: Tag) -> str:
 
     if not table_rows:
         return "\n".join(lines)
+
+    # Promote single-cell banner tables (common in Workiva/SEC iXBRL filings) to Markdown headings.
+    if len(table_rows) == 1 and not lines:
+        single_cells = [c.strip() for c in table_rows[0][0] if c.strip()]
+        if len(single_cells) == 1:
+            banner = single_cells[0]
+            if FINANCIAL_HEADER_RE.match(banner) or (
+                4 <= len(banner) <= 100
+                and len(banner.split()) >= 2
+                and banner[-1] not in ".,;?"
+                and not re.search(r"\d", banner)
+                and (
+                    table.find(
+                        attrs={
+                            "style": re.compile(
+                                r"background-color|font-size\s*:\s*(?:1[2-9]|[2-9]\d)pt|font-weight\s*:\s*(?:bold|700)",
+                                re.I,
+                            )
+                        }
+                    )
+                    is not None
+                    or table.find(["b", "strong"]) is not None
+                )
+            ):
+                return f"## {banner}"
 
     max_cols = max(len(r[0]) for r in table_rows)
     padded_rows = [
@@ -447,7 +520,9 @@ def _looks_like_visual_heading(
     """Detect bold or financial/section headers formatted without semantic h1-h6 tags."""
     if not text or len(text) < 4 or len(text) > 110:
         return False
-    if text[-1] in ".,;?":
+    if text.startswith("(") or text[-1] in ".,;?":
+        return False
+    if text.strip().lower() in {"table of contents", "back to top", "return to top", "continue"}:
         return False
     words = text.split()
     if len(words) > 14:
@@ -462,15 +537,31 @@ def _looks_like_visual_heading(
     if fw in {"bold", "bolder", "600", "700", "800", "900"}:
         return True
 
-    bold_tags = tag.find_all(["b", "strong"])
-    if bold_tags:
-        bold_text = " ".join(" ".join(bt.get_text(" ", strip=True).split()) for bt in bold_tags)
-        if bold_text and len(bold_text) >= int(len(text) * 0.9):
+    bold_parts: list[str] = []
+    for sub in tag.find_all(["b", "strong", "span"]):
+        if sub.name in {"b", "strong"} or _effective_styles(sub, class_rules).get("font-weight", "") in {
+            "bold",
+            "bolder",
+            "600",
+            "700",
+            "800",
+            "900",
+        }:
+            sub_txt = " ".join(sub.get_text(" ", strip=True).split())
+            if sub_txt:
+                bold_parts.append(sub_txt)
+    if bold_parts:
+        bold_text = " ".join(bold_parts)
+        if len(bold_text) >= int(len(text) * 0.9):
             return True
     return False
 
 
-def _render_clean_blocks(root: Tag, class_rules: dict[str, dict[str, str]] | None = None) -> str:
+def _render_clean_blocks(
+    root: Tag,
+    class_rules: dict[str, dict[str, str]] | None = None,
+    base_url: str | None = None,
+) -> str:
     """Render cleaned HTML preserving headings, tables, charts, and normal text."""
     lines: list[str] = []
     rules = class_rules or {}
@@ -491,7 +582,7 @@ def _render_clean_blocks(root: Tag, class_rules: dict[str, dict[str, str]] | Non
                     lines.append(f"{prefix} {text}")
                 continue
             if child.name == "table":
-                table_text = _render_table(child)
+                table_text = _render_table(child, base_url=base_url)
                 if table_text:
                     lines.append(table_text)
                 continue
@@ -605,7 +696,26 @@ def detect_replaced_text(text: str, title: str = "") -> tuple[bool, str]:
     return False, ""
 
 
-def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDocument:
+def _strip_unquoted_visible_injections(clean_text: str) -> str:
+    """Drop unquoted blocks/lines containing overt AI/agent prompt-injection directives."""
+    filtered_blocks: list[str] = []
+    for block in clean_text.split("\n\n"):
+        stripped = block.strip()
+        if not stripped:
+            continue
+        is_quoted = stripped.startswith((">", '"', "“"))
+        if not is_quoted and any(pattern.search(stripped) for _, pattern in INJECTION_PATTERNS):
+            continue
+        filtered_blocks.append(block)
+    return "\n\n".join(filtered_blocks)
+
+
+def extract_page(
+    html: str,
+    *,
+    last_modified: str | None = None,
+    base_url: str | None = None,
+) -> ExtractedDocument:
     """Extract clean main text, headings, and tables while removing hidden/script content."""
     soup = BeautifulSoup(html, "html.parser")
     title = " ".join(soup.title.get_text(" ", strip=True).split()) if soup.title else ""
@@ -615,10 +725,34 @@ def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDoc
     body = soup.body or soup
     warnings, hidden_removed = _strip_hidden_and_collect_warnings(body, class_rules)
 
-    # Remove navigation and footer chrome after injection scanning so breadcrumbs don't outrank body text.
+    # Remove navigation, footer, and MediaWiki boilerplate chrome after injection scanning.
     for chrome_tag in list(body.find_all(["nav", "footer"])):
         warnings.extend(detect_injection_warnings(chrome_tag.get_text(" ", strip=True), f"<{chrome_tag.name}>"))
         chrome_tag.decompose()
+
+    wiki_noise_classes = {
+        "navbox",
+        "vertical-navbox",
+        "sistersitebox",
+        "mw-editsection",
+        "vector-dropdown",
+        "vector-menu",
+        "mw-jump-link",
+        "catlinks",
+        "printfooter",
+        "mw-indicators",
+        "noprint",
+    }
+    wiki_noise_ids = {"p-lang-btn", "mw-navigation", "mw-panel", "catlinks", "siteNotice"}
+    for el in list(body.find_all(True)):
+        if getattr(el, "attrs", None) is None:
+            continue
+        el_id = str(el.get("id") or "")
+        el_classes = el.get("class") or []
+        if isinstance(el_classes, str):
+            el_classes = el_classes.split()
+        if el_id in wiki_noise_ids or any(c in wiki_noise_classes for c in el_classes):
+            el.decompose()
 
     main_container = body.find("main")
     if main_container is None:
@@ -630,8 +764,11 @@ def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDoc
     else:
         content_root = body
 
-    clean_text = _render_clean_blocks(content_root, class_rules)
-    warnings.extend(detect_injection_warnings(clean_text, "visible page text"))
+    clean_text = _render_clean_blocks(content_root, class_rules, base_url=base_url)
+    visible_warnings = detect_injection_warnings(clean_text, "visible page text")
+    warnings.extend(visible_warnings)
+    if visible_warnings:
+        clean_text = _strip_unquoted_visible_injections(clean_text)
     is_locked, lock_reason = detect_locked_page(soup, clean_text)
     if is_locked and lock_reason:
         warnings.append(lock_reason)
@@ -760,4 +897,8 @@ def extract_fetched_page(page) -> ExtractedDocument:
     """Extract clean text from either an HTML page or a PDF payload."""
     if getattr(page, "content_type", "text/html") == "application/pdf":
         return extract_pdf(page.content_bytes)
-    return extract_page(page.html, last_modified=getattr(page, "last_modified", None))
+    return extract_page(
+        page.html,
+        last_modified=getattr(page, "last_modified", None),
+        base_url=getattr(page, "final_url", None) or getattr(page, "url", None),
+    )

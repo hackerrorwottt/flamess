@@ -8,14 +8,29 @@ import hashlib
 import ipaddress
 import re
 import socket
+import ssl
 from typing import Awaitable, Callable
 from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 import httpx
+try:
+    import truststore
+except ImportError:  # pragma: no cover
+    truststore = None  # type: ignore[assignment]
 
 from app.cache import auth_session_cache, cookie_cache_key, page_cache
 from app.config import Settings, load_settings
+
+
+def _build_ssl_context() -> ssl.SSLContext | bool:
+    """Use OS trust store (via truststore) so servers missing intermediate certs verify strictly."""
+    if truststore is not None:
+        try:
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except Exception:
+            pass
+    return True
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 USER_AGENT = "EvidenceSearch/1.0 (bot@evidencesearch.org)"
@@ -324,7 +339,7 @@ async def fetch_pages_parallel(
 
     read_timeout = max(cfg.request_timeout_seconds, 14.0) if len(urls) == 1 else cfg.request_timeout_seconds
     timeout = httpx.Timeout(read_timeout, connect=min(6.0, read_timeout))
-    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
         return await _run_with_client(owned_client)
 
 
@@ -397,6 +412,10 @@ async def search_tavily(
                 continue
             raw_date = item.get("published_date")
             published_date = str(raw_date).strip() if raw_date else None
+            if not published_date:
+                published_date = _extract_date_candidate(url) or _extract_date_candidate(
+                    f"{item.get('title') or ''} {item.get('content') or ''}"
+                )
             raw_score = item.get("score")
             score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
             hits.append(
@@ -414,8 +433,76 @@ async def search_tavily(
         return await _post(client)
 
     timeout = httpx.Timeout(cfg.request_timeout_seconds)
-    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
         return await _post(owned_client)
+
+
+WIKI_SEARCH_URL = "https://en.wikipedia.org/w/api.php"
+WIKI_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "between", "both", "by", "did", "does",
+    "for", "from", "give", "has", "how", "in", "is", "it", "many", "not", "of", "on",
+    "or", "other", "than", "that", "the", "this", "to", "was", "were", "what", "when",
+    "where", "which", "who", "whom", "with", "year", "years",
+}
+
+
+async def search_wikipedia(
+    query: str,
+    *,
+    max_results: int = 5,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[SearchHit]:
+    """Query Wikipedia's public search API cleanly as a fast non-blocking supplement."""
+    words = [w for w in re.findall(r"[A-Za-z0-9'-]+", query) if w.lower() not in WIKI_STOPWORDS]
+    srsearch = " ".join(words[:7]) if len(words) > 7 else query.strip()
+    if not srsearch:
+        return []
+
+    params = {
+        "action": "query",
+        "list": "search",
+        "srsearch": srsearch,
+        "srlimit": str(max(1, min(10, max_results))),
+        "format": "json",
+    }
+
+    async def _get(active_client: httpx.AsyncClient) -> list[SearchHit]:
+        resp = await active_client.get(
+            WIKI_SEARCH_URL,
+            params=params,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        hits: list[SearchHit] = []
+        for idx, item in enumerate(data.get("query", {}).get("search", [])):
+            title = str(item.get("title") or "").strip()
+            if not title or title.startswith(("Talk:", "User:", "Wikipedia:", "Category:")):
+                continue
+            slug = quote_plus(title.replace(" ", "_")).replace("%2F", "/")
+            url = f"https://en.wikipedia.org/wiki/{slug}"
+            raw_snip = re.sub(r"<[^>]+>", "", str(item.get("snippet") or ""))
+            snippet = " ".join(raw_snip.split())
+            hits.append(
+                SearchHit(
+                    url=url,
+                    title=f"{title} - Wikipedia",
+                    snippet=snippet,
+                    published_date=None,
+                    score=max(0.30, 0.55 - idx * 0.05),
+                )
+            )
+        return hits
+
+    try:
+        if client is not None:
+            return await _get(client)
+        timeout = httpx.Timeout(2.5, connect=2.0)
+        async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
+            return await _get(owned_client)
+    except Exception:
+        return []
 
 
 async def search_and_fetch(
@@ -447,7 +534,7 @@ async def search_and_fetch(
         return await _run(client)
 
     timeout = httpx.Timeout(cfg.request_timeout_seconds)
-    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
         return await _run(owned_client)
 
 
@@ -606,7 +693,7 @@ async def resolve_account_cookie(
         return (await _authenticate(client)), allowed_host
 
     timeout = httpx.Timeout(cfg.request_timeout_seconds)
-    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
         return (await _authenticate(owned_client)), allowed_host
 
 
@@ -625,9 +712,26 @@ def _build_source_query_url(search_url: str, query: str) -> tuple[str, bool]:
 
 
 def _extract_date_candidate(text: str) -> str | None:
-    """Extract YYYY-MM-DD from an arbitrary string if present."""
-    match = re.search(r"(?<!\d)((?:19|20)\d{2}-\d{2}-\d{2})(?!\d)", text or "")
-    return match.group(1) if match else None
+    """Extract YYYY-MM-DD from ISO dates, /YYYY/mon/DD/ paths, or SEC filing filenames."""
+    raw = text or ""
+    iso_match = re.search(r"(?<!\d)((?:19|20)\d{2})[-/](0[1-9]|1[0-2])[-/](0[1-9]|[12]\d|3[01])(?!\d)", raw)
+    if iso_match:
+        return f"{iso_match.group(1)}-{iso_match.group(2)}-{iso_match.group(3)}"
+    months = {
+        "jan": "01", "feb": "02", "mar": "03", "apr": "04", "may": "05", "jun": "06",
+        "jul": "07", "aug": "08", "sep": "09", "oct": "10", "nov": "11", "dec": "12",
+    }
+    mon_match = re.search(
+        r"(?<!\d)((?:19|20)\d{2})/(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/(0?[1-9]|[12]\d|3[01])(?:/|$)",
+        raw,
+        re.IGNORECASE,
+    )
+    if mon_match:
+        return f"{mon_match.group(1)}-{months[mon_match.group(2).lower()]}-{int(mon_match.group(3)):02d}"
+    compact_match = re.search(r"[-_]((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=\.(?:htm|html|pdf)|$)", raw, re.IGNORECASE)
+    if compact_match:
+        return f"{compact_match.group(1)}-{compact_match.group(2)}-{compact_match.group(3)}"
+    return None
 
 
 def _parse_source_search_response(response: httpx.Response, base_url: str) -> list[SearchHit]:
@@ -792,5 +896,5 @@ async def search_source_url(
         return await _run(client)
 
     timeout = httpx.Timeout(cfg.request_timeout_seconds)
-    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+    async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
         return await _run(owned_client)

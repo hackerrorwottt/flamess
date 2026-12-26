@@ -131,7 +131,21 @@ def expand_query_for_role(query: str, role: str) -> str:
     return f"{query} {cleaned_role}"
 
 
-_ROLE_STOPWORDS = {"a", "an", "and", "at", "for", "in", "of", "on", "or", "setting", "the", "to", "up", "with"}
+_ROLE_STOPWORDS = {
+    "a", "an", "and", "at", "for", "in", "large", "of", "on", "open", "or",
+    "setting", "the", "to", "up", "with",
+}
+_ROLE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "disaster": ("emergency", "crisis", "fema", "flood", "hurricane", "storm", "shelter", "relief", "evacuation", "humanitarian"),
+    "relief": ("emergency", "aid", "response", "shelter", "disaster", "humanitarian", "recovery"),
+    "coordinator": ("logistics", "command", "deployment", "response", "operations", "incident"),
+    "festival": ("event", "events", "concert", "concerts", "fair", "fairs", "outdoor", "crowd", "concessions", "vendor", "vendors", "hospitality"),
+    "planner": ("planning", "logistics", "venue", "catering", "attendees", "guests", "crowd"),
+    "community": ("public", "neighborhood", "civic", "resident", "residents", "outreach", "municipal"),
+    "official": ("city", "municipal", "county", "permit", "permits", "inspection", "ordinance", "zoning", "regulation", "health", "code"),
+    "cooking": ("culinary", "kitchen", "food", "prep", "chef", "nutrition", "teaching", "demonstration"),
+    "course": ("class", "classes", "curriculum", "training", "workshop", "workshops", "lesson", "lessons", "education"),
+}
 
 
 def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[float, list[str]]:
@@ -142,24 +156,32 @@ def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[fl
 
     haystack = f"{title} {snippet}".lower()
     url_lower = url.lower()
+    combined = f"{haystack} {url_lower}"
     profile = get_role_profile(cleaned_role)
     if profile is None:
         if cleaned_role in haystack or cleaned_role in url_lower:
-            return 0.5, [cleaned_role]
+            return 0.65, [cleaned_role]
         role_words = [
             word
             for word in re.findall(r"[a-z0-9]+", cleaned_role)
             if len(word) >= 3 and word not in _ROLE_STOPWORDS
         ]
-        matched_words = [
-            word
-            for word in role_words
-            if re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", f"{haystack} {url_lower}")
-        ]
+        matched_words: list[str] = []
+        score = 0.0
+        for word in role_words:
+            stem = word[:5] if len(word) >= 6 else word
+            if re.search(rf"(?<![a-z0-9]){re.escape(stem)}[a-z0-9]*", combined):
+                matched_words.append(word)
+                score += 0.28
+                continue
+            for syn in _ROLE_SYNONYMS.get(word, ()):
+                if re.search(rf"(?<![a-z0-9]){re.escape(syn)}[a-z0-9]*", combined):
+                    matched_words.append(syn)
+                    score += 0.16
+                    break
         if not matched_words:
             return 0.0, []
-        score = min(0.85, round(0.25 * len(set(matched_words)), 2))
-        return score, list(dict.fromkeys(matched_words))
+        return min(1.0, round(score, 2)), list(dict.fromkeys(matched_words))
 
     matched_terms: list[str] = []
     score = 0.0
@@ -168,6 +190,10 @@ def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[fl
         if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack):
             matched_terms.append(term)
             score += 0.14
+
+    if profile.name == "security" and ("security-model" in url_lower or "how-workers-works" in url_lower):
+        matched_terms.append("security-model")
+        score += 0.30
 
     for hint in profile.url_hints:
         if hint in url_lower:

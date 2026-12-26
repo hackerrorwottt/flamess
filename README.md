@@ -34,7 +34,7 @@ app/
 static/
 └── index.html   # Plain dark-mode HTML/CSS/JS demo (textContent-only rendering)
 eval.py          # Live 15-question evaluation runner
-tests/           # 51 unit & end-to-end tests
+tests/           # Unit & end-to-end tests, including agent-search/1 contract coverage
 ```
 
 ## Setup
@@ -71,10 +71,11 @@ tests/           # 51 unit & end-to-end tests
 - `POST /verify` (`{"claim": "...", "url": "...", "cookie": ""}`) — Verifies a claim against a target URL (allows `/test-injection` and `/test-locked`, blocks other local/private URLs; cookies are scoped strictly to the initial host and never sent to redirects or Gemini).
 - `POST /watch` (`{"url": "...", "cookie": ""}`) & `GET /watch` — Monitors a public URL and reports added, removed, and modified sections.
 
-### Provisional Live-Benchmark Endpoints
-- `POST /find` (`{"query": "...", "role": "", "freshness": ""}`) — Returns ranked public links with `date` (`"unknown"` if absent), `trust_score`, `trust_explanation`, `why_it_fits`, `replaced`, and `spam_flagged` (returning top 3 differentiated results when `role` is specified).
-- `POST /inspect` (`{"url": "...", "query": "", "cookie": "", "use_cache": true}`) — Returns heading/table/chart `outline` (`slice_id`, `heading`, `kind`, `token_count`, `relevance_score`), `warnings`, `locked`, and `cached` without the page body.
-- `POST /open` (`{"url": "...", "slice_id": "...", "cookie": "", "use_cache": true}`) — Returns only the requested section, table, or chart slice.
+### Benchmark API (`agent-search/1`)
+- `POST /find` (`{"contract":"agent-search/1","query":"...","role":null,"freshness":null}`) — Returns ranked links as `results[]` entries with exactly `url`, `title`, `date`, `trust` (0–1), and `why`; missing dates are `null`. Results are capped to keep replies compact.
+- `POST /inspect` (`{"contract":"agent-search/1","url":"...","query":"..."}`) — Returns an `outline[]` of `{slice_id, kind, title, tokens}` and structured `warnings[]`, without page content.
+- `POST /open` (`{"contract":"agent-search/1","url":"...","slice_id":"..."}`) — Returns only the requested slice as `{slice_id, kind, content, date, warnings}`.
+- These contract responses are covered by offline request/response tests; no live benchmark run is claimed by that coverage.
 
 ## Hack the Flame 2.0 Blocker Coverage
 
