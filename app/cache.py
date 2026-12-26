@@ -60,9 +60,11 @@ def cookie_cache_key(cookie_header: str) -> str:
 
 page_cache: TTLCache[object] = TTLCache(ttl_seconds=300.0)
 search_response_cache: TTLCache[object] = TTLCache(ttl_seconds=180.0)
+auth_session_cache: TTLCache[str] = TTLCache(ttl_seconds=300.0)
 
 
 def clear_all_caches() -> None:
-    """Clear both page and search response caches (used by tests)."""
+    """Clear page, search response, and auth session caches (used by tests)."""
     page_cache.clear()
     search_response_cache.clear()
+    auth_session_cache.clear()

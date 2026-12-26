@@ -302,10 +302,13 @@ def _render_table(table: Tag) -> str:
             lines.append(f"Table: {cap_text}")
 
     table_rows: list[tuple[list[str], bool]] = []
-    for tr in table.find_all("tr"):
+    direct_rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") == table]
+    for tr in direct_rows:
         row_cells: list[str] = []
         has_th = False
         for cell in tr.find_all(["th", "td"]):
+            if cell.find_parent("tr") != tr:
+                continue
             if cell.name == "th":
                 has_th = True
             text = " ".join(cell.get_text(" ", strip=True).split())
@@ -435,7 +438,7 @@ def _normalize_iso_date(raw_value: str) -> str | None:
     text = raw_value.strip()
     if not text:
         return None
-    iso_match = re.search(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", text)
+    iso_match = re.search(r"(?<!\d)((?:19|20)\d{2}-\d{2}-\d{2})(?!\d)", text)
     if iso_match:
         return iso_match.group(1)
     try:
@@ -511,7 +514,11 @@ def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDoc
         warnings.extend(detect_injection_warnings(chrome_tag.get_text(" ", strip=True), f"<{chrome_tag.name}>"))
         chrome_tag.decompose()
 
-    main_container = body.find("main") or body.find("article")
+    main_container = body.find("main")
+    if main_container is None:
+        articles = body.find_all("article")
+        if len(articles) == 1:
+            main_container = articles[0]
     if main_container is not None and len(main_container.get_text(" ", strip=True)) >= 20:
         content_root = main_container
     else:

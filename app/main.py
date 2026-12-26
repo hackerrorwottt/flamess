@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import date
+import json
 from pathlib import Path
 import re
 import time
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import httpx
 from pydantic import BaseModel, Field
 
@@ -36,18 +40,65 @@ from app.roles import expand_query_for_role, score_role_fit
 from app.spam import assess_source_quality
 from app.search import (
     SearchHit,
+    UnsafeURLError,
     fetch_pages_parallel,
     filter_safe_hits,
+    resolve_account_cookie,
     search_and_fetch,
+    search_source_url,
     search_tavily,
+    validate_fetch_url,
 )
 from app.watch import check_and_update_watch, list_watched_urls
+
+AGENT_SEARCH_CONTRACT = "agent-search/1"
+FIND_INSPECT_MAX_BYTES = 65_536
+OPEN_MAX_BYTES = 262_144
 
 app = FastAPI(
     title="Evidence Search",
     description="Search engine for AI agents returning grounded passages with injection detection.",
     version="0.1.0",
 )
+
+
+class AgentSearchError(Exception):
+    """Structured error mapped to the agent-search/1 JSON error envelope."""
+
+    def __init__(
+        self,
+        code: Literal["unsupported", "blocked", "not_found", "internal"],
+        message: str,
+        status_code: int = 400,
+    ) -> None:
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        super().__init__(message)
+
+
+@app.exception_handler(AgentSearchError)
+async def agent_search_error_handler(_request: Request, exc: AgentSearchError) -> JSONResponse:
+    """Return agent-search/1 structured error JSON without redirects."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    """Return agent-search/1 error JSON when contract requests fail schema validation."""
+    try:
+        raw = await request.body()
+        if raw and b"agent-search/" in raw:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"code": "unsupported", "message": "Invalid agent-search/1 request payload."}},
+            )
+    except Exception:
+        pass
+    return await request_validation_exception_handler(request, exc)
 
 TEST_INJECTION_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -116,11 +167,14 @@ class EvidenceResponse(BaseModel):
 
 
 class FindRequest(BaseModel):
-    """Provisional request body for POST /find."""
+    """Request body for POST /find (supports provisional and agent-search/1 formats)."""
 
-    query: str = Field(..., min_length=1, max_length=500)
-    role: str = Field(default="", max_length=100)
-    freshness: str = Field(default="", max_length=50)
+    contract: str | None = Field(default=None, max_length=64)
+    query: str = Field(..., min_length=1, max_length=1000)
+    role: str | None = Field(default="", max_length=200)
+    freshness: str | dict[str, Any] | None = ""
+    source: dict[str, Any] | None = None
+    account: dict[str, Any] | None = None
 
 
 class FindResultItem(BaseModel):
@@ -145,11 +199,13 @@ class FindResponse(BaseModel):
 
 
 class InspectRequest(BaseModel):
-    """Provisional request body for POST /inspect."""
+    """Request body for POST /inspect (supports provisional and agent-search/1 formats)."""
 
+    contract: str | None = Field(default=None, max_length=64)
     url: str = Field(..., min_length=1, max_length=2048)
-    query: str = Field(default="", max_length=500)
+    query: str = Field(default="", max_length=1000)
     cookie: str = Field(default="", max_length=4096)
+    account: dict[str, Any] | None = None
     use_cache: bool = True
 
 
@@ -177,11 +233,13 @@ class InspectResponse(BaseModel):
 
 
 class OpenRequest(BaseModel):
-    """Provisional request body for POST /open."""
+    """Request body for POST /open (supports provisional and agent-search/1 formats)."""
 
+    contract: str | None = Field(default=None, max_length=64)
     url: str = Field(..., min_length=1, max_length=2048)
-    slice_id: str = Field(..., min_length=1, max_length=128)
+    slice_id: str = Field(..., min_length=1, max_length=200)
     cookie: str = Field(default="", max_length=4096)
+    account: dict[str, Any] | None = None
     use_cache: bool = True
 
 
@@ -452,6 +510,7 @@ async def _fetch_and_extract_single(
     cfg: Settings,
     client: httpx.AsyncClient | None,
     cookie_header: str = "",
+    allowed_cookie_host: str | None = None,
     use_cache: bool = True,
 ) -> tuple[str, ExtractedDocument, bool]:
     """Fetch a single URL safely and extract clean text without hidden/injection content."""
@@ -461,6 +520,7 @@ async def _fetch_and_extract_single(
         allow_test_injection=allow_test_injection,
         client=client,
         cookie_header=cookie_header,
+        allowed_cookie_host=allowed_cookie_host,
         allow_pdf=True,
         use_cache=use_cache,
     )
@@ -468,14 +528,165 @@ async def _fetch_and_extract_single(
         reason = skipped[0].reason if skipped else "Failed to fetch URL"
         if "Page is locked" in reason:
             status_code = 423
-        elif "Disallowed" in reason or "URL" in reason or "DNS" in reason:
+        elif "Disallowed" in reason or "URL" in reason or "DNS" in reason or "Unsupported content-type" in reason:
             status_code = 400
+        elif "404" in reason or "410" in reason:
+            status_code = 404
         else:
             status_code = 502
         raise HTTPException(status_code=status_code, detail=reason)
 
     page = pages[0]
     return page.final_url, extract_fetched_page(page), page.from_cache
+
+
+def _validate_agent_contract(contract: str | None) -> bool:
+    """Return True for agent-search/1 requests; raise AgentSearchError on unknown contract."""
+    if contract is None:
+        return False
+    if contract != AGENT_SEARCH_CONTRACT:
+        raise AgentSearchError("unsupported", f"Unsupported contract: {contract}", status_code=400)
+    return True
+
+
+def _parse_freshness_input(freshness: str | dict[str, Any] | None, *, is_agent: bool) -> tuple[str, int | None]:
+    """Normalize freshness from string or {max_age_days: int} into Tavily time_range and days."""
+    if freshness is None:
+        return "", None
+    if isinstance(freshness, str):
+        return freshness.strip(), None
+    if isinstance(freshness, dict):
+        if not freshness:
+            return "", None
+        days = freshness.get("max_age_days")
+        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+            raise AgentSearchError(
+                "unsupported",
+                "freshness.max_age_days must be a positive integer",
+                status_code=400,
+            )
+        if days <= 1:
+            return "day", days
+        if days <= 7:
+            return "week", days
+        if days <= 31:
+            return "month", days
+        if days <= 365:
+            return "year", days
+        return "", days
+    if is_agent:
+        raise AgentSearchError("unsupported", "freshness must be null or {max_age_days}", status_code=400)
+    return "", None
+
+
+def _strict_iso_date(raw_date: str | None) -> str | None:
+    """Return YYYY-MM-DD if raw_date contains an ISO date, otherwise None."""
+    if not raw_date:
+        return None
+    match = re.search(r"(?<!\d)((?:19|20)\d{2}-\d{2}-\d{2})(?!\d)", raw_date.strip())
+    if not match:
+        return None
+    candidate = match.group(1)
+    try:
+        date.fromisoformat(candidate)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _map_agent_warnings(
+    raw_warnings: list[str],
+    *,
+    is_locked: bool = False,
+    lock_reason: str = "",
+    is_replaced: bool = False,
+    replaced_reason: str = "",
+) -> list[dict[str, str]]:
+    """Map internal warning strings into agent-search/1 {code, detail} warning objects."""
+    mapped: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(code: str, detail: str) -> None:
+        clean_detail = " ".join(detail.split())[:300]
+        if not clean_detail:
+            return
+        key = (code, clean_detail)
+        if key not in seen:
+            seen.add(key)
+            mapped.append({"code": code, "detail": clean_detail})
+
+    if is_locked:
+        _add("login_required", lock_reason or "Authentication required to read full page.")
+    if is_replaced:
+        _add("outdated", replaced_reason or "Page appears outdated or replaced.")
+
+    for w in raw_warnings:
+        low = w.lower()
+        if "login" in low or "locked" in low or "sign in" in low or "authentication" in low:
+            _add("login_required", w)
+        elif "not found" in low:
+            _add("not_found", w)
+        elif "outdated" in low or "replaced" in low or "deprecated" in low:
+            _add("outdated", w)
+        elif any(tok in low for tok in ("injection", "hidden", "same-color", "comment", "aria-hidden", "display:none", "visibility:", "opacity:0", "offscreen")):
+            _add("injection", w)
+        elif any(tok in low for tok in ("partial", "truncated", "skipped")):
+            _add("partial", w)
+        else:
+            _add("other", w)
+    return mapped
+
+
+async def _resolve_request_cookie(
+    url: str,
+    raw_cookie: str,
+    account: dict[str, Any] | None,
+    *,
+    cfg: Settings,
+    client: httpx.AsyncClient | None,
+    is_agent: bool,
+) -> tuple[str, str | None]:
+    """Resolve host-scoped cookies from optional account credentials or raw cookie header."""
+    if account:
+        try:
+            cookie_hdr, allowed_host = await resolve_account_cookie(
+                account,
+                url,
+                settings=cfg,
+                client=client,
+            )
+            if cookie_hdr:
+                return cookie_hdr, allowed_host
+            return raw_cookie.strip(), allowed_host
+        except UnsafeURLError as exc:
+            if is_agent:
+                raise AgentSearchError("blocked", str(exc), status_code=400) from exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            if is_agent:
+                raise AgentSearchError("blocked", f"Account login failed: {exc}", status_code=400) from exc
+            raise HTTPException(status_code=502, detail=f"Account login failed: {exc}") from exc
+    return raw_cookie.strip(), None
+
+
+def _raise_agent_fetch_error(exc: HTTPException) -> None:
+    """Translate HTTPException from _fetch_and_extract_single into AgentSearchError."""
+    detail = str(exc.detail)
+    if exc.status_code == 404:
+        raise AgentSearchError("not_found", detail, status_code=404) from exc
+    if exc.status_code == 423:
+        raise AgentSearchError("blocked", detail, status_code=423) from exc
+    if exc.status_code == 400:
+        code: Literal["unsupported", "blocked", "not_found", "internal"] = (
+            "unsupported" if "Unsupported content-type" in detail else "blocked"
+        )
+        raise AgentSearchError(code, detail, status_code=400) from exc
+    raise AgentSearchError("internal", detail, status_code=502) from exc
+
+
+def _serialized_byte_len(payload: dict[str, Any]) -> int:
+    """Return UTF-8 byte length of compact JSON serialization."""
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def _score_find_hit(
@@ -537,8 +748,10 @@ def _score_find_hit(
     )
 
     query_terms = set(tokenize_for_bm25(f"{query} {role}"))
+    raw_query_terms = set(tokenize_for_bm25(query))
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
     overlap = sorted(query_terms & hit_terms)
+    raw_overlap_count = len(raw_query_terms & hit_terms)
     fit_parts: list[str] = []
     if quality.is_spam:
         fit_parts.append("[SPAM/AFFILIATE]")
@@ -580,6 +793,7 @@ def _score_find_hit(
         + hit.score
         + trust_score
         + freshness_bonus
+        + min(0.45, 0.08 * raw_overlap_count)
         - (0.6 if is_replaced else 0.0)
         - (0.7 if quality.is_spam else 0.0)
     )
@@ -656,39 +870,100 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
     )
 
 
-@app.post("/find", response_model=FindResponse)
-async def find_endpoint(payload: FindRequest) -> FindResponse:
+@app.post("/find", response_model=None)
+async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
     """Return ranked public links with date, trust score, and fit explanation."""
     started = time.perf_counter()
+    is_agent = _validate_agent_contract(payload.contract)
     cfg = _get_settings()
     client = _get_http_client()
 
-    search_query = expand_query_for_role(payload.query, payload.role)
-    candidate_limit = 10 if payload.role.strip() else cfg.max_search_results
+    role_str = (payload.role or "").strip()
+    freshness_str, max_age_days = _parse_freshness_input(payload.freshness, is_agent=is_agent)
+    search_query = expand_query_for_role(payload.query, role_str)
+    candidate_limit = 10 if (is_agent or role_str) else cfg.max_search_results
+
+    source_search_url = ""
+    if isinstance(payload.source, dict) and payload.source.get("search_url"):
+        source_search_url = str(payload.source["search_url"]).strip()
+
     try:
-        hits = await search_tavily(
-            search_query,
-            freshness=payload.freshness,
-            max_results=candidate_limit,
-            settings=cfg,
-            client=client,
-        )
+        if source_search_url:
+            cookie_hdr, allowed_host = await _resolve_request_cookie(
+                source_search_url,
+                "",
+                payload.account,
+                cfg=cfg,
+                client=client,
+                is_agent=is_agent,
+            )
+            hits = await search_source_url(
+                source_search_url,
+                payload.query,
+                cookie_header=cookie_hdr,
+                allowed_cookie_host=allowed_host,
+                settings=cfg,
+                client=client,
+            )
+        else:
+            hits = await search_tavily(
+                search_query,
+                freshness=freshness_str,
+                max_results=candidate_limit,
+                settings=cfg,
+                client=client,
+            )
+    except UnsafeURLError as exc:
+        if is_agent:
+            raise AgentSearchError("blocked", str(exc), status_code=400) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
+        if is_agent:
+            raise AgentSearchError("internal", str(exc), status_code=500) from exc
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
+        if is_agent:
+            raise AgentSearchError("internal", f"Search API request failed: {exc}", status_code=502) from exc
         raise HTTPException(status_code=502, detail=f"Search API request failed: {exc}") from exc
 
     safe_hits, skipped = await filter_safe_hits(hits, settings=cfg)
     warnings = [f"Skipped {item.url}: {item.reason}" for item in skipped]
 
     sibling_snippets = [hit.snippet for hit in safe_hits]
-    scored_items = [
-        _score_find_hit(hit, payload.query, payload.role, payload.freshness, sibling_snippets)
-        for hit in safe_hits
-    ]
+    scored_items: list[tuple[float, FindResultItem]] = []
+    today = date.today()
+    for hit in safe_hits:
+        sort_key, item = _score_find_hit(hit, payload.query, role_str, freshness_str, sibling_snippets)
+        if max_age_days is not None:
+            iso_date = _strict_iso_date(item.date)
+            if iso_date is not None:
+                age_days = (today - date.fromisoformat(iso_date)).days
+                if 0 <= age_days <= max_age_days:
+                    sort_key += 0.25
+                elif age_days > max_age_days:
+                    sort_key -= 0.45
+        scored_items.append((sort_key, item))
+
     scored_items.sort(key=lambda pair: pair[0], reverse=True)
     final_items = [item for _, item in scored_items]
-    if payload.role.strip():
+
+    if is_agent:
+        agent_results = [
+            {
+                "url": item.url,
+                "title": item.title,
+                "date": _strict_iso_date(item.date),
+                "trust": item.trust_score,
+                "why": item.why_it_fits[:300],
+            }
+            for item in final_items[:10]
+        ]
+        response_data: dict[str, Any] = {"results": agent_results}
+        while _serialized_byte_len(response_data) > FIND_INSPECT_MAX_BYTES and agent_results:
+            agent_results.pop()
+        return JSONResponse(content=response_data)
+
+    if role_str:
         final_items = final_items[:3]
 
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -699,21 +974,45 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
     )
 
 
-@app.post("/inspect", response_model=InspectResponse)
-async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
+@app.post("/inspect", response_model=None)
+async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONResponse:
     """Return a page's heading/table outline and injection warnings without full text."""
     started = time.perf_counter()
+    is_agent = _validate_agent_contract(payload.contract)
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc, from_cache = await _fetch_and_extract_single(
+    cookie_hdr, allowed_host = await _resolve_request_cookie(
         payload.url,
-        allow_test_injection=False,
+        payload.cookie,
+        payload.account,
         cfg=cfg,
         client=client,
-        cookie_header=payload.cookie,
-        use_cache=payload.use_cache,
+        is_agent=is_agent,
     )
+
+    try:
+        final_url, doc, from_cache = await _fetch_and_extract_single(
+            payload.url,
+            allow_test_injection=False,
+            cfg=cfg,
+            client=client,
+            cookie_header=cookie_hdr,
+            allowed_cookie_host=allowed_host,
+            use_cache=payload.use_cache,
+        )
+    except HTTPException as exc:
+        if not is_agent:
+            raise
+        if exc.status_code == 423:
+            return JSONResponse(
+                content={
+                    "outline": [],
+                    "warnings": [{"code": "login_required", "detail": str(exc.detail)[:300]}],
+                }
+            )
+        _raise_agent_fetch_error(exc)
+
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
     chunks = chunk_by_heading(page_input)
@@ -721,6 +1020,50 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     if payload.query.strip():
         chunks = score_chunks(payload.query, chunks)
         chunks.sort(key=lambda c: c.score, reverse=True)
+
+    if is_agent:
+        if doc.is_locked:
+            return JSONResponse(
+                content={
+                    "outline": [],
+                    "warnings": _map_agent_warnings(
+                        doc.warnings,
+                        is_locked=True,
+                        lock_reason=doc.lock_reason,
+                        is_replaced=doc.is_replaced,
+                        replaced_reason=doc.replaced_reason,
+                    ),
+                }
+            )
+
+        agent_outline = [
+            {
+                "slice_id": chunk.slice_id[:200],
+                "kind": _chunk_kind(chunk.text),
+                "title": (chunk.heading.lstrip("# ").strip() or "(intro)")[:200],
+                "tokens": max(0, estimate_tokens(chunk.text)),
+            }
+            for chunk in chunks[:200]
+            if chunk.slice_id
+        ]
+        agent_warnings = _map_agent_warnings(
+            doc.warnings,
+            is_locked=doc.is_locked,
+            lock_reason=doc.lock_reason,
+            is_replaced=doc.is_replaced,
+            replaced_reason=doc.replaced_reason,
+        )
+        if len(chunks) > 200:
+            agent_warnings.append(
+                {
+                    "code": "partial",
+                    "detail": f"Outline truncated from {len(chunks)} to 200 slices.",
+                }
+            )
+        response_data: dict[str, Any] = {"outline": agent_outline, "warnings": agent_warnings}
+        while _serialized_byte_len(response_data) > FIND_INSPECT_MAX_BYTES and agent_outline:
+            agent_outline.pop()
+        return JSONResponse(content=response_data)
 
     outline = [
         OutlineSlice(
@@ -746,28 +1089,78 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     )
 
 
-@app.post("/open", response_model=OpenResponse)
-async def open_endpoint(payload: OpenRequest) -> OpenResponse:
+@app.post("/open", response_model=None)
+async def open_endpoint(payload: OpenRequest) -> OpenResponse | JSONResponse:
     """Return only the requested heading section or table slice from a page."""
     started = time.perf_counter()
+    is_agent = _validate_agent_contract(payload.contract)
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc, from_cache = await _fetch_and_extract_single(
+    cookie_hdr, allowed_host = await _resolve_request_cookie(
         payload.url,
-        allow_test_injection=False,
+        payload.cookie,
+        payload.account,
         cfg=cfg,
         client=client,
-        cookie_header=payload.cookie,
-        use_cache=payload.use_cache,
+        is_agent=is_agent,
     )
+
+    try:
+        final_url, doc, from_cache = await _fetch_and_extract_single(
+            payload.url,
+            allow_test_injection=False,
+            cfg=cfg,
+            client=client,
+            cookie_header=cookie_hdr,
+            allowed_cookie_host=allowed_host,
+            use_cache=payload.use_cache,
+        )
+    except HTTPException as exc:
+        if not is_agent:
+            raise
+        _raise_agent_fetch_error(exc)
+
+    if is_agent and doc.is_locked:
+        raise AgentSearchError("blocked", doc.lock_reason or "Page requires login.", status_code=423)
+
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
     chunks = chunk_by_heading(page_input)
 
     target = next((chunk for chunk in chunks if chunk.slice_id == payload.slice_id), None)
     if target is None:
+        if is_agent:
+            raise AgentSearchError("not_found", f"No such slice: {payload.slice_id}", status_code=404)
         raise HTTPException(status_code=404, detail=f"Slice not found: {payload.slice_id}")
+
+    if is_agent:
+        agent_warnings = _map_agent_warnings(
+            doc.warnings,
+            is_locked=doc.is_locked,
+            lock_reason=doc.lock_reason,
+            is_replaced=doc.is_replaced,
+            replaced_reason=doc.replaced_reason,
+        )
+        content = target.text
+        response_data: dict[str, Any] = {
+            "slice_id": target.slice_id,
+            "kind": _chunk_kind(target.text),
+            "content": content,
+            "date": _strict_iso_date(doc.published_date),
+            "warnings": agent_warnings,
+        }
+        if _serialized_byte_len(response_data) > OPEN_MAX_BYTES:
+            agent_warnings.append(
+                {"code": "partial", "detail": "Slice content truncated to fit 256 KiB reply limit."}
+            )
+            overhead = _serialized_byte_len({**response_data, "content": ""})
+            budget = max(0, OPEN_MAX_BYTES - overhead - 16)
+            encoded = content.encode("utf-8")[:budget]
+            response_data["content"] = encoded.decode("utf-8", errors="ignore")
+            while _serialized_byte_len(response_data) > OPEN_MAX_BYTES and response_data["content"]:
+                response_data["content"] = response_data["content"][:-256]
+        return JSONResponse(content=response_data)
 
     tokens_after = estimate_tokens(target.text)
     latency_ms = int((time.perf_counter() - started) * 1000)

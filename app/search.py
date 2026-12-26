@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import hashlib
 import ipaddress
+import re
 import socket
 from typing import Awaitable, Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
+from bs4 import BeautifulSoup
 import httpx
 
-from app.cache import cookie_cache_key, page_cache
+from app.cache import auth_session_cache, cookie_cache_key, page_cache
 from app.config import Settings, load_settings
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+USER_AGENT = "EvidenceSearch/1.0 (bot@evidencesearch.org)"
 MAX_REDIRECTS = 5
 ALLOWED_SCHEMES = {"http", "https"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -183,17 +187,22 @@ async def fetch_page(
     test_injection_path: str = "/test-injection",
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
+    allowed_cookie_host: str | None = None,
     allow_pdf: bool = False,
     use_cache: bool = True,
 ) -> FetchedPage:
-    """Fetch a single URL safely, validating redirects and scoping cookies to the initial host."""
+    """Fetch a single URL safely, validating redirects and scoping cookies to the target host."""
     current_url = await validate_fetch_url(
         url,
         allow_test_injection=allow_test_injection,
         test_injection_path=test_injection_path,
         resolver=resolver,
     )
-    cache_key = f"{current_url}|{int(allow_pdf)}|{cookie_cache_key(cookie_header)}"
+    initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+    expected_cookie_host = (allowed_cookie_host or initial_host).rstrip(".").lower()
+    effective_cookie = cookie_header.strip() if initial_host == expected_cookie_host else ""
+
+    cache_key = f"{current_url}|{int(allow_pdf)}|{cookie_cache_key(effective_cookie)}"
     if use_cache:
         cached_page = page_cache.get(cache_key)
         if isinstance(cached_page, FetchedPage):
@@ -208,15 +217,12 @@ async def fetch_page(
                 from_cache=True,
             )
 
-    initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
-    scoped_cookie = cookie_header.strip()
-
     for _ in range(MAX_REDIRECTS + 1):
         current_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
-        headers = {"User-Agent": "EvidenceSearchBot/0.1"}
+        headers = {"User-Agent": USER_AGENT}
         # Never forward cookies to a different domain, including across redirects.
-        if scoped_cookie and current_host == initial_host:
-            headers["Cookie"] = scoped_cookie
+        if effective_cookie and current_host == expected_cookie_host:
+            headers["Cookie"] = effective_cookie
 
         response = await client.get(
             current_url,
@@ -276,6 +282,7 @@ async def fetch_pages_parallel(
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
+    allowed_cookie_host: str | None = None,
     allow_pdf: bool = False,
     use_cache: bool = True,
 ) -> tuple[list[FetchedPage], list[SkippedURL]]:
@@ -291,6 +298,7 @@ async def fetch_pages_parallel(
                 test_injection_path=cfg.test_injection_path,
                 resolver=resolver,
                 cookie_header=cookie_header if len(urls) == 1 else "",
+                allowed_cookie_host=allowed_cookie_host,
                 allow_pdf=allow_pdf,
                 use_cache=use_cache,
             )
@@ -429,6 +437,351 @@ async def search_and_fetch(
             allow_pdf=True,
         )
         return SearchFetchResult(hits=hits, pages=pages, skipped=skipped)
+
+    if client is not None:
+        return await _run(client)
+
+    timeout = httpx.Timeout(cfg.request_timeout_seconds)
+    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+        return await _run(owned_client)
+
+
+def _format_cookie_header(jar: httpx.Cookies) -> str:
+    """Format cookie jar entries into a request Cookie header string."""
+    return "; ".join(f"{name}={value}" for name, value in jar.items())
+
+
+async def resolve_account_cookie(
+    account: dict[str, object] | None,
+    target_url: str,
+    *,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+    resolver: ResolverFn | None = None,
+) -> tuple[str, str | None]:
+    """Resolve site-scoped Cookie header and allowed host from an optional account object."""
+    if not account or not isinstance(account, dict):
+        return "", None
+
+    target_host = (urlparse(target_url).hostname or "").rstrip(".").lower()
+    raw_cookie = str(account.get("cookie") or "").strip()
+    login_url = str(account.get("login_url") or "").strip()
+    username = str(account.get("username") or "").strip()
+    password = str(account.get("password") or "").strip()
+
+    allowed_host = target_host or None
+    if login_url:
+        validated_login_url = await validate_fetch_url(
+            login_url,
+            allow_test_injection=False,
+            test_injection_path=(settings or load_settings()).test_injection_path,
+            resolver=resolver,
+        )
+        login_host = (urlparse(validated_login_url).hostname or "").rstrip(".").lower()
+        if target_host and login_host != target_host:
+            # Never reuse an account/session across unrelated sites.
+            return "", login_host
+        allowed_host = login_host
+    else:
+        validated_login_url = ""
+
+    if raw_cookie:
+        return raw_cookie, allowed_host
+
+    if not (validated_login_url and username and password and allowed_host):
+        return "", allowed_host
+
+    cache_digest = hashlib.sha256(f"{allowed_host}|{username}|{password}".encode("utf-8")).hexdigest()[:24]
+    cached_cookie = auth_session_cache.get(cache_digest)
+    if cached_cookie:
+        return cached_cookie, allowed_host
+
+    cfg = settings or load_settings()
+
+    async def _authenticate(active_client: httpx.AsyncClient) -> str:
+        jar = httpx.Cookies()
+        get_resp = await active_client.get(
+            validated_login_url,
+            follow_redirects=False,
+            headers={"User-Agent": USER_AGENT},
+        )
+        jar.extract_cookies(get_resp)
+
+        action_url = validated_login_url
+        form_data: dict[str, str] = {"username": username, "password": password}
+        if "html" in (get_resp.headers.get("content-type") or "").lower() and get_resp.text:
+            soup = BeautifulSoup(get_resp.text, "html.parser")
+            form = soup.find("form")
+            if form is not None:
+                raw_action = str(form.get("action") or "").strip()
+                if raw_action:
+                    candidate_action = urljoin(validated_login_url, raw_action)
+                    validated_action = await validate_fetch_url(
+                        candidate_action,
+                        allow_test_injection=False,
+                        test_injection_path=cfg.test_injection_path,
+                        resolver=resolver,
+                    )
+                    if (urlparse(validated_action).hostname or "").rstrip(".").lower() == allowed_host:
+                        action_url = validated_action
+                parsed_fields: dict[str, str] = {}
+                user_field = "username"
+                pass_field = "password"
+                for inp in form.find_all("input"):
+                    name = str(inp.get("name") or "").strip()
+                    if not name:
+                        continue
+                    inp_type = str(inp.get("type") or "text").strip().lower()
+                    if inp_type == "password":
+                        pass_field = name
+                    elif inp_type in {"text", "email"} and any(
+                        tok in name.lower() for tok in ("user", "email", "login", "name", "id")
+                    ):
+                        user_field = name
+                    elif inp_type == "hidden":
+                        parsed_fields[name] = str(inp.get("value") or "")
+                parsed_fields[user_field] = username
+                parsed_fields[pass_field] = password
+                form_data = parsed_fields
+
+        post_headers = {"User-Agent": USER_AGENT}
+        existing_cookie = _format_cookie_header(jar)
+        if existing_cookie:
+            post_headers["Cookie"] = existing_cookie
+
+        post_resp = await active_client.post(
+            action_url,
+            data=form_data,
+            follow_redirects=False,
+            headers=post_headers,
+        )
+        jar.extract_cookies(post_resp)
+
+        if post_resp.status_code in {400, 415, 422} and not jar:
+            json_resp = await active_client.post(
+                action_url,
+                json={"username": username, "password": password},
+                follow_redirects=False,
+                headers=post_headers,
+            )
+            jar.extract_cookies(json_resp)
+            post_resp = json_resp
+
+        # Follow up to MAX_REDIRECTS only within the same allowed host to capture final session cookies.
+        current_resp = post_resp
+        current_url = action_url
+        for _ in range(MAX_REDIRECTS):
+            if current_resp.status_code not in {301, 302, 303, 307, 308}:
+                break
+            location = current_resp.headers.get("location")
+            if not location:
+                break
+            next_url = await validate_fetch_url(
+                urljoin(current_url, location),
+                allow_test_injection=False,
+                test_injection_path=cfg.test_injection_path,
+                resolver=resolver,
+            )
+            if (urlparse(next_url).hostname or "").rstrip(".").lower() != allowed_host:
+                break
+            redir_headers = {"User-Agent": USER_AGENT}
+            cookie_str = _format_cookie_header(jar)
+            if cookie_str:
+                redir_headers["Cookie"] = cookie_str
+            current_resp = await active_client.get(next_url, follow_redirects=False, headers=redir_headers)
+            jar.extract_cookies(current_resp)
+            current_url = next_url
+
+        cookie_header_str = _format_cookie_header(jar)
+        if cookie_header_str:
+            auth_session_cache.set(cache_digest, cookie_header_str)
+        return cookie_header_str
+
+    if client is not None:
+        return (await _authenticate(client)), allowed_host
+
+    timeout = httpx.Timeout(cfg.request_timeout_seconds)
+    async with httpx.AsyncClient(timeout=timeout) as owned_client:
+        return (await _authenticate(owned_client)), allowed_host
+
+
+def _build_source_query_url(search_url: str, query: str) -> tuple[str, bool]:
+    """Attach query to search_url via {query}/{q} placeholder or ?q= query parameter."""
+    if "{query}" in search_url or "{q}" in search_url:
+        encoded = quote_plus(query)
+        return search_url.replace("{query}", encoded).replace("{q}", encoded), True
+    parsed = urlparse(search_url)
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if any(k.lower() in {"q", "query"} for k, _ in pairs):
+        return search_url, False
+    pairs.append(("q", query))
+    updated = parsed._replace(query=urlencode(pairs))
+    return urlunparse(updated), True
+
+
+def _extract_date_candidate(text: str) -> str | None:
+    """Extract YYYY-MM-DD from an arbitrary string if present."""
+    match = re.search(r"(?<!\d)((?:19|20)\d{2}-\d{2}-\d{2})(?!\d)", text or "")
+    return match.group(1) if match else None
+
+
+def _parse_source_search_response(response: httpx.Response, base_url: str) -> list[SearchHit]:
+    """Parse search results from a benchmark test-site search response (JSON or HTML)."""
+    ctype = (response.headers.get("content-type") or "").lower()
+    raw_text = response.text or ""
+    hits: list[SearchHit] = []
+    seen_urls: set[str] = set()
+
+    if "json" in ctype or raw_text.lstrip().startswith(("{", "[")):
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        items: list[object] = []
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            for key in ("results", "items", "hits", "pages", "entries"):
+                if isinstance(payload.get(key), list):
+                    items = payload[key]
+                    break
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            raw_url = str(item.get("url") or item.get("href") or item.get("link") or "").strip()
+            if not raw_url:
+                continue
+            full_url = urljoin(base_url, raw_url)
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            title = str(item.get("title") or item.get("name") or "").strip()
+            snippet = str(
+                item.get("snippet")
+                or item.get("content")
+                or item.get("summary")
+                or item.get("description")
+                or item.get("excerpt")
+                or ""
+            ).strip()
+            raw_date = item.get("date") or item.get("published_date") or item.get("updated_at") or ""
+            published_date = _extract_date_candidate(str(raw_date))
+            raw_score = item.get("score")
+            score = float(raw_score) if isinstance(raw_score, (int, float)) else max(0.2, 0.9 - idx * 0.05)
+            hits.append(
+                SearchHit(
+                    url=full_url,
+                    title=title,
+                    snippet=snippet,
+                    published_date=published_date,
+                    score=score,
+                )
+            )
+        if hits:
+            return hits
+
+    soup = BeautifulSoup(raw_text, "html.parser")
+    container = soup.find("main") or soup.body or soup
+    anchor_blocks = container.find_all(["article", "li", "tr"])
+    candidates: list[tuple[str, str, str, str | None]] = []
+
+    for block in anchor_blocks:
+        anchor = block.find("a", href=True)
+        if anchor is None:
+            continue
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        full_url = urljoin(base_url, href)
+        title = " ".join(anchor.get_text(" ", strip=True).split())
+        snippet = " ".join(block.get_text(" ", strip=True).split())
+        time_tag = block.find("time")
+        date_src = str(time_tag.get("datetime") or time_tag.get_text(" ", strip=True)) if time_tag else snippet
+        candidates.append((full_url, title, snippet, _extract_date_candidate(date_src)))
+
+    if not candidates:
+        for anchor in container.find_all("a", href=True):
+            href = str(anchor.get("href") or "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:")):
+                continue
+            full_url = urljoin(base_url, href)
+            title = " ".join(anchor.get_text(" ", strip=True).split())
+            parent_text = " ".join(anchor.parent.get_text(" ", strip=True).split()) if anchor.parent else title
+            candidates.append((full_url, title, parent_text, _extract_date_candidate(parent_text)))
+
+    for idx, (full_url, title, snippet, pub_date) in enumerate(candidates):
+        if full_url in seen_urls or full_url.rstrip("/") == base_url.rstrip("/"):
+            continue
+        seen_urls.add(full_url)
+        hits.append(
+            SearchHit(
+                url=full_url,
+                title=title,
+                snippet=snippet[:500],
+                published_date=pub_date,
+                score=max(0.2, 0.9 - idx * 0.04),
+            )
+        )
+    return hits
+
+
+async def search_source_url(
+    search_url: str,
+    query: str,
+    *,
+    cookie_header: str = "",
+    allowed_cookie_host: str | None = None,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+    resolver: ResolverFn | None = None,
+) -> list[SearchHit]:
+    """Query a benchmark test-site source.search_url safely and return parsed hits."""
+    cfg = settings or load_settings()
+
+    async def _fetch_once(active_client: httpx.AsyncClient, target: str) -> tuple[str, httpx.Response]:
+        current_url = await validate_fetch_url(
+            target,
+            allow_test_injection=False,
+            test_injection_path=cfg.test_injection_path,
+            resolver=resolver,
+        )
+        initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+        expected_cookie_host = (allowed_cookie_host or initial_host).rstrip(".").lower()
+        effective_cookie = cookie_header.strip() if initial_host == expected_cookie_host else ""
+
+        for _ in range(MAX_REDIRECTS + 1):
+            current_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+            headers = {"User-Agent": USER_AGENT}
+            if effective_cookie and current_host == expected_cookie_host:
+                headers["Cookie"] = effective_cookie
+            resp = await active_client.get(current_url, follow_redirects=False, headers=headers)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                current_url = await validate_fetch_url(
+                    urljoin(current_url, location),
+                    allow_test_injection=False,
+                    test_injection_path=cfg.test_injection_path,
+                    resolver=resolver,
+                )
+                continue
+            return current_url, resp
+        raise httpx.TooManyRedirects(f"Exceeded {MAX_REDIRECTS} redirects")
+
+    async def _run(active_client: httpx.AsyncClient) -> list[SearchHit]:
+        query_url, modified = _build_source_query_url(search_url, query)
+        final_url, resp = await _fetch_once(active_client, query_url)
+        if resp.status_code < 400:
+            hits = _parse_source_search_response(resp, final_url)
+            if hits or not modified:
+                return hits
+        if modified:
+            final_url, fallback_resp = await _fetch_once(active_client, search_url)
+            fallback_resp.raise_for_status()
+            return _parse_source_search_response(fallback_resp, final_url)
+        resp.raise_for_status()
+        return []
 
     if client is not None:
         return await _run(client)

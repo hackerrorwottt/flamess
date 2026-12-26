@@ -83,6 +83,27 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
         ),
         url_hints=("/docs", "/api", "/developer", "/reference", "docs.", "developer."),
     ),
+    "finance": RoleProfile(
+        name="finance",
+        query_terms="pricing cost charge monthly requests billing fee plan",
+        positive_terms=(
+            "pricing",
+            "cost",
+            "charge",
+            "monthly",
+            "minimum",
+            "million",
+            "requests",
+            "billing",
+            "fee",
+            "fees",
+            "plan",
+            "paid",
+            "rate",
+            "usage",
+        ),
+        url_hints=("/pricing", "/plans", "/billing", "/workers/platform/pricing"),
+    ),
 }
 
 
@@ -102,6 +123,9 @@ def expand_query_for_role(query: str, role: str) -> str:
     return f"{query} {cleaned_role}"
 
 
+_ROLE_STOPWORDS = {"a", "an", "and", "at", "for", "in", "of", "on", "or", "setting", "the", "to", "up", "with"}
+
+
 def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[float, list[str]]:
     """Score how well a candidate result matches the requested role (0.0 to 1.0)."""
     cleaned_role = role.strip().lower()
@@ -112,8 +136,22 @@ def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[fl
     url_lower = url.lower()
     profile = get_role_profile(cleaned_role)
     if profile is None:
-        matched = [cleaned_role] if cleaned_role in haystack or cleaned_role in url_lower else []
-        return (0.35 if matched else 0.0), matched
+        if cleaned_role in haystack or cleaned_role in url_lower:
+            return 0.5, [cleaned_role]
+        role_words = [
+            word
+            for word in re.findall(r"[a-z0-9]+", cleaned_role)
+            if len(word) >= 3 and word not in _ROLE_STOPWORDS
+        ]
+        matched_words = [
+            word
+            for word in role_words
+            if re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", f"{haystack} {url_lower}")
+        ]
+        if not matched_words:
+            return 0.0, []
+        score = min(0.85, round(0.25 * len(set(matched_words)), 2))
+        return score, list(dict.fromkeys(matched_words))
 
     matched_terms: list[str] = []
     score = 0.0
