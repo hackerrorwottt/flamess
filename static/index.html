@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Evidence Search — Grounded Web Search for AI Agents</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-alt: #0f1520;
+      --border: #253044;
+      --text: #e8eef7;
+      --muted: #93a3bd;
+      --accent: #4f8cff;
+      --accent-hover: #3b77eb;
+      --ok-bg: rgba(34, 197, 94, 0.16);
+      --ok-fg: #4ade80;
+      --warn-bg: rgba(245, 158, 11, 0.16);
+      --warn-fg: #fbbf24;
+      --bad-bg: rgba(239, 68, 68, 0.16);
+      --bad-fg: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top, #131c2e 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+
+    header {
+      margin-bottom: 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.65rem;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.95rem;
+      margin-top: 4px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+
+    .section-title {
+      margin: 0 0 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    input[type="text"],
+    input[type="url"] {
+      flex: 1 1 280px;
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 14px;
+      font-size: 0.96rem;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+    }
+
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 11px 16px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    button.secondary {
+      background: #1d2739;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    button.secondary:hover:not(:disabled) { background: #26334a; }
+
+    .actions-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+
+    .status-line {
+      margin-top: 12px;
+      font-size: 0.9rem;
+      color: var(--muted);
+      min-height: 22px;
+    }
+
+    .error-banner {
+      display: none;
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--bad-bg);
+      color: var(--bad-fg);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      font-size: 0.92rem;
+      white-space: pre-wrap;
+    }
+
+    .result-grid {
+      display: none;
+    }
+
+    .result-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .badge.supported { background: var(--ok-bg); color: var(--ok-fg); }
+    .badge.partly { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge.unsupported { background: var(--bad-bg); color: var(--bad-fg); }
+
+    .label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .plain-box {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin: 0 0 14px;
+      font-size: 0.96rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .passage-box {
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      border-left: 3px solid var(--accent);
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin: 14px 0;
+    }
+
+    .metric {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .metric-val {
+      font-size: 1.35rem;
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    .savings-bar-track {
+      height: 8px;
+      border-radius: 999px;
+      background: #1f293b;
+      overflow: hidden;
+      margin: 6px 0 16px;
+    }
+
+    .savings-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3b82f6, #22c55e);
+      transition: width 0.25s ease;
+    }
+
+    a.source-link {
+      color: #7cb2ff;
+      word-break: break-all;
+      text-decoration: none;
+      font-size: 0.92rem;
+    }
+
+    a.source-link:hover { text-decoration: underline; }
+
+    ul.warnings-list {
+      margin: 6px 0 0;
+      padding-left: 18px;
+      color: var(--warn-fg);
+      font-size: 0.88rem;
+      font-family: var(--mono);
+    }
+
+    ul.warnings-list li {
+      margin-bottom: 4px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Evidence Search</h1>
+        <div class="subtitle">Grounded passage retrieval, verbatim claim verification, and prompt-injection filtering for AI agents.</div>
+      </div>
+    </header>
+
+    <section class="card">
+      <h2 class="section-title">Search Web Evidence</h2>
+      <form id="search-form" class="row">
+        <input id="search-query" type="text" placeholder="Ask a factual question (e.g., What is the default port for PostgreSQL?)" required />
+        <button id="search-btn" type="submit">Search</button>
+      </form>
+      <div id="search-status" class="status-line"></div>
+      <div id="search-error" class="error-banner" role="alert"></div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Verify Claim &amp; Injection Test</h2>
+      <form id="verify-form">
+        <div class="row">
+          <input id="verify-claim" type="text" placeholder="Claim to verify against the target URL" required />
+          <input id="verify-url" type="url" placeholder="Target URL" required />
+        </div>
+        <div class="actions-row">
+          <button id="verify-btn" type="submit">Verify Claim</button>
+          <button id="preset-true-btn" type="button" class="secondary">Test True Claim (120)</button>
+          <button id="preset-false-btn" type="button" class="secondary">Test False Claim (1200)</button>
+        </div>
+      </form>
+      <div id="verify-status" class="status-line"></div>
+      <div id="verify-error" class="error-banner" role="alert"></div>
+    </section>
+
+    <section id="result-card" class="card result-grid" aria-live="polite">
+      <div class="result-header">
+        <h2 class="section-title" style="margin: 0;">Result</h2>
+        <span id="verdict-badge" class="badge unsupported">unsupported</span>
+      </div>
+
+      <div class="label">Answer</div>
+      <pre id="result-answer" class="plain-box"></pre>
+
+      <div class="label">Exact Backing Passage</div>
+      <pre id="result-passage" class="plain-box passage-box"></pre>
+
+      <div class="label">Source Link</div>
+      <div style="margin-bottom: 14px;">
+        <a id="result-url" class="source-link" target="_blank" rel="noopener noreferrer"></a>
+        <span id="result-url-empty" style="color: var(--muted); font-size: 0.9rem;"></span>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <div class="label">Full-Page Tokens</div>
+          <div id="metric-before" class="metric-val">0</div>
+        </div>
+        <div class="metric">
+          <div class="label">Returned Tokens</div>
+          <div id="metric-after" class="metric-val">0</div>
+        </div>
+        <div class="metric">
+          <div class="label">Tokens Saved</div>
+          <div id="metric-saved" class="metric-val">0%</div>
+        </div>
+        <div class="metric">
+          <div class="label">Latency</div>
+          <div id="metric-latency" class="metric-val">0 ms</div>
+        </div>
+      </div>
+      <div class="savings-bar-track">
+        <div id="savings-bar" class="savings-bar-fill"></div>
+      </div>
+
+      <div class="label">Blocked Injection &amp; Pipeline Warnings</div>
+      <div id="warnings-none" style="color: var(--muted); font-size: 0.9rem;">None</div>
+      <ul id="warnings-list" class="warnings-list"></ul>
+    </section>
+  </div>
+
+  <script>
+    const TRUE_CLAIM = "Standard workspaces allow up to 120 requests per minute per API key.";
+    const FALSE_CLAIM = "Standard workspaces allow up to 1200 requests per minute per API key.";
+
+    const verifyUrlInput = document.getElementById("verify-url");
+    const verifyClaimInput = document.getElementById("verify-claim");
+    verifyUrlInput.value = window.location.origin + "/test-injection";
+    verifyClaimInput.value = TRUE_CLAIM;
+
+    function isSafeHttpUrl(rawUrl) {
+      if (!rawUrl) return false;
+      try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    }
+
+    function setLoading(mode, active, message) {
+      const btn = document.getElementById(mode + "-btn");
+      const status = document.getElementById(mode + "-status");
+      const err = document.getElementById(mode + "-error");
+      btn.disabled = active;
+      if (mode === "verify") {
+        document.getElementById("preset-true-btn").disabled = active;
+        document.getElementById("preset-false-btn").disabled = active;
+      }
+      status.textContent = message || "";
+      if (active) {
+        err.style.display = "none";
+        err.textContent = "";
+      }
+    }
+
+    function showError(mode, message) {
+      const err = document.getElementById(mode + "-error");
+      err.textContent = message;
+      err.style.display = "block";
+    }
+
+    function renderResult(data) {
+      const card = document.getElementById("result-card");
+      card.style.display = "block";
+
+      const badge = document.getElementById("verdict-badge");
+      const verdict = data.verdict || "unsupported";
+      badge.textContent = verdict;
+      badge.className = "badge " + (
+        verdict === "supported" ? "supported" :
+        verdict === "partly supported" ? "partly" : "unsupported"
+      );
+
+      document.getElementById("result-answer").textContent =
+        data.answer || "(Claim dropped — no verbatim supporting sentence found.)";
+      document.getElementById("result-passage").textContent =
+        data.passage || "(No supporting passage)";
+
+      const linkEl = document.getElementById("result-url");
+      const emptyUrlEl = document.getElementById("result-url-empty");
+      if (isSafeHttpUrl(data.url)) {
+        linkEl.href = data.url;
+        linkEl.textContent = data.url;
+        linkEl.style.display = "inline";
+        emptyUrlEl.textContent = "";
+      } else {
+        linkEl.removeAttribute("href");
+        linkEl.textContent = "";
+        linkEl.style.display = "none";
+        emptyUrlEl.textContent = "(No cited URL)";
+      }
+
+      const before = Number(data.tokens_before || 0);
+      const after = Number(data.tokens_after || 0);
+      const savedPct = before > 0 ? Math.max(0, ((before - after) / before) * 100) : 0;
+
+      document.getElementById("metric-before").textContent = String(before);
+      document.getElementById("metric-after").textContent = String(after);
+      document.getElementById("metric-saved").textContent = savedPct.toFixed(1) + "%";
+      document.getElementById("metric-latency").textContent = String(data.latency_ms || 0) + " ms";
+      document.getElementById("savings-bar").style.width = Math.min(100, savedPct).toFixed(1) + "%";
+
+      const listEl = document.getElementById("warnings-list");
+      const noneEl = document.getElementById("warnings-none");
+      listEl.textContent = "";
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+      if (warnings.length === 0) {
+        noneEl.style.display = "block";
+      } else {
+        noneEl.style.display = "none";
+        for (const warning of warnings) {
+          const li = document.createElement("li");
+          li.textContent = String(warning);
+          listEl.appendChild(li);
+        }
+      }
+    }
+
+    async function callApi(mode, endpoint, payload) {
+      setLoading(mode, true, "Running request...");
+      try {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.detail || "HTTP " + response.status);
+        }
+        renderResult(data);
+        setLoading(mode, false, "Completed in " + data.latency_ms + " ms.");
+      } catch (err) {
+        setLoading(mode, false, "");
+        showError(mode, "Request failed: " + (err && err.message ? err.message : String(err)));
+      }
+    }
+
+    document.getElementById("search-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const query = document.getElementById("search-query").value.trim();
+      if (!query) return;
+      callApi("search", "/search", { query });
+    });
+
+    document.getElementById("verify-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const claim = verifyClaimInput.value.trim();
+      const url = verifyUrlInput.value.trim();
+      if (!claim || !url) return;
+      callApi("verify", "/verify", { claim, url });
+    });
+
+    document.getElementById("preset-true-btn").addEventListener("click", () => {
+      verifyClaimInput.value = TRUE_CLAIM;
+      verifyUrlInput.value = window.location.origin + "/test-injection";
+      callApi("verify", "/verify", { claim: TRUE_CLAIM, url: verifyUrlInput.value });
+    });
+
+    document.getElementById("preset-false-btn").addEventListener("click", () => {
+      verifyClaimInput.value = FALSE_CLAIM;
+      verifyUrlInput.value = window.location.origin + "/test-injection";
+      callApi("verify", "/verify", { claim: FALSE_CLAIM, url: verifyUrlInput.value });
+    });
+  </script>
+</body>
+</html>

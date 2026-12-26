@@ -10,7 +10,7 @@ from typing import Literal
 import httpx
 
 from app.config import Settings, load_settings
-from app.ranker import TextChunk, sentence_exists_in_chunks
+from app.ranker import TextChunk, is_official_docs_url, sentence_exists_in_chunks
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 Verdict = Literal["supported", "partly supported", "unsupported"]
@@ -46,7 +46,8 @@ def _format_chunks_untrusted(chunks: list[TextChunk]) -> str:
     """Wrap retrieved chunks in explicit untrusted-data delimiters."""
     parts: list[str] = ["<untrusted_sources>"]
     for idx, chunk in enumerate(chunks, start=1):
-        parts.append(f"[Source {idx}] URL: {chunk.url}")
+        official_tag = " (official docs)" if is_official_docs_url(chunk.url) else ""
+        parts.append(f"[Source {idx}] URL: {chunk.url}{official_tag}")
         if chunk.title:
             parts.append(f"Title: {chunk.title}")
         parts.append(chunk.text)
@@ -126,7 +127,7 @@ async def answer_from_chunks(
         '- "has_answer": boolean (true only if the sources directly answer the question)\n'
         '- "answer": concise direct answer string (empty string if has_answer is false)\n'
         '- "supporting_sentence": exact verbatim sentence copied from the sources that backs the answer (empty string if none)\n'
-        '- "url": exact URL of the source containing supporting_sentence (empty string if none)\n'
+        '- "url": exact URL of the source containing supporting_sentence (preferring an official docs source when multiple sources equally support the answer; empty string if none)\n'
     )
     data = await _call_gemini_json(prompt, settings=cfg, client=client)
     has_answer = bool(data.get("has_answer"))
@@ -172,7 +173,7 @@ async def verify_claim(
         "Verify whether the sources support the claim. Return a JSON object with keys:\n"
         '- "verdict": one of "supported", "partly supported", or "unsupported"\n'
         '- "supporting_sentence": exact verbatim sentence copied from the sources that backs the claim (empty string if unsupported)\n'
-        '- "url": exact URL of the source containing supporting_sentence (empty string if unsupported)\n'
+        '- "url": exact URL of the source containing supporting_sentence (preferring an official docs source when multiple sources equally support the claim; empty string if unsupported)\n'
     )
     data = await _call_gemini_json(prompt, settings=cfg, client=client)
     verdict = _normalize_verdict(str(data.get("verdict") or "unsupported"))

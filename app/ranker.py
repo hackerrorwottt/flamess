@@ -5,11 +5,42 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+from urllib.parse import urlparse
 
 from rank_bm25 import BM25Okapi
 
 TOKEN_SPLIT_RE = re.compile(r"[a-z0-9]+")
 HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+)$")
+
+OFFICIAL_HOST_PREFIXES = ("docs.", "developer.", "api.", "man.", "spec.", "learn.")
+OFFICIAL_DOMAINS = (
+    "github.com",
+    "python.org",
+    "postgresql.org",
+    "fastapi.tiangolo.com",
+    "mozilla.org",
+    "w3.org",
+    "rfc-editor.org",
+    "arxiv.org",
+    "readthedocs.io",
+    "github.io",
+)
+OFFICIAL_TLDS = (".gov", ".edu", ".org")
+OFFICIAL_PATH_PREFIXES = ("/docs/", "/documentation/", "/manual/", "/reference/", "/api/", "/spec/")
+
+
+def is_official_docs_url(url: str) -> bool:
+    """Heuristic check for official documentation, standards, and authoritative domains."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if not host:
+        return False
+    if host.startswith(OFFICIAL_HOST_PREFIXES) or host.endswith(OFFICIAL_TLDS):
+        return True
+    if any(host == d or host.endswith(f".{d}") for d in OFFICIAL_DOMAINS):
+        return True
+    return any(path.startswith(prefix) for prefix in OFFICIAL_PATH_PREFIXES)
 
 
 @dataclass(frozen=True)
@@ -121,7 +152,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
         return []
 
     query_tokens = tokenize_for_bm25(query)
-    corpus_tokens = [tokenize_for_bm25(chunk.text) for chunk in chunks]
+    corpus_tokens = [tokenize_for_bm25(f"{chunk.title} {chunk.text}") for chunk in chunks]
     if not query_tokens or not any(corpus_tokens):
         return list(chunks)
 
@@ -148,13 +179,32 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     ]
 
 
-def rank_chunks(query: str, pages: list[PageInput], *, top_k: int = 5) -> list[TextChunk]:
+def rank_chunks(
+    query: str,
+    pages: list[PageInput],
+    *,
+    top_k: int = 5,
+    prefer_official: bool = True,
+) -> list[TextChunk]:
     """Chunk all pages by heading and return top_k chunks ranked by BM25."""
     all_chunks: list[TextChunk] = []
     for page in pages:
         all_chunks.extend(chunk_by_heading(page))
 
     scored = score_chunks(query, all_chunks)
+    if prefer_official:
+        scored = [
+            TextChunk(
+                url=c.url,
+                title=c.title,
+                heading=c.heading,
+                text=c.text,
+                # Boost only chunks that already match the query so irrelevant docs never win.
+                score=c.score * 1.35 if (c.score > 0 and is_official_docs_url(c.url)) else c.score,
+                slice_id=c.slice_id,
+            )
+            for c in scored
+        ]
     scored.sort(key=lambda c: c.score, reverse=True)
     return scored[:top_k]
 

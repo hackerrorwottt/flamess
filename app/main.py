@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import time
 from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 import httpx
 from pydantic import BaseModel, Field
 
@@ -18,6 +19,7 @@ from app.ranker import (
     PageInput,
     chunk_by_heading,
     estimate_tokens,
+    is_official_docs_url,
     rank_chunks,
     score_chunks,
     tokenize_for_bm25,
@@ -182,6 +184,15 @@ def _get_http_client() -> httpx.AsyncClient | None:
     return getattr(app.state, "http_client", None)
 
 
+STATIC_INDEX_PATH = Path(__file__).resolve().parent.parent / "static" / "index.html"
+
+
+@app.get("/", response_class=FileResponse)
+def index() -> FileResponse:
+    """Serve the plain HTML demo page."""
+    return FileResponse(STATIC_INDEX_PATH, media_type="text/html")
+
+
 @app.get("/health")
 def health() -> dict[str, str | bool]:
     """Return service liveness and whether API keys are configured."""
@@ -283,19 +294,6 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     )
 
 
-AUTHORITATIVE_HOST_PREFIXES = ("docs.", "developer.", "api.")
-AUTHORITATIVE_DOMAINS = (
-    "github.com",
-    "python.org",
-    "fastapi.tiangolo.com",
-    "mozilla.org",
-    "w3.org",
-    "rfc-editor.org",
-    "arxiv.org",
-)
-AUTHORITATIVE_TLDS = (".gov", ".edu", ".org")
-
-
 def _chunk_kind(text: str) -> Literal["section", "table"]:
     """Classify a chunk as table when pipe-delimited rows are present."""
     for line in text.splitlines():
@@ -328,16 +326,6 @@ async def _fetch_and_extract_single(
     return page.final_url, extract_page(page.html)
 
 
-def _is_authoritative_host(host: str) -> bool:
-    """Heuristic check for official docs, standards, and public-interest domains."""
-    lowered = host.lower().rstrip(".")
-    if lowered.startswith(AUTHORITATIVE_HOST_PREFIXES):
-        return True
-    if lowered.endswith(AUTHORITATIVE_TLDS):
-        return True
-    return any(lowered == d or lowered.endswith(f".{d}") for d in AUTHORITATIVE_DOMAINS)
-
-
 def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tuple[float, FindResultItem]:
     """Compute trust score, explanation, date, and fit summary for a /find result."""
     parsed = urlparse(hit.url)
@@ -350,7 +338,7 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
     if parsed.scheme.lower() == "https":
         score += 0.20
         reasons.append("HTTPS (+0.20)")
-    if _is_authoritative_host(host):
+    if is_official_docs_url(hit.url):
         score += 0.20
         reasons.append("authoritative host (+0.20)")
     if date_value != "unknown":
