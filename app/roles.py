@@ -1,0 +1,140 @@
+"""Role-aware query expansion and relevance scoring for /find and /search."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+
+
+@dataclass(frozen=True)
+class RoleProfile:
+    """Search intent keywords and URL/text signals for a specific agent role."""
+
+    name: str
+    query_terms: str
+    positive_terms: tuple[str, ...]
+    url_hints: tuple[str, ...]
+
+
+ROLE_PROFILES: dict[str, RoleProfile] = {
+    "sales": RoleProfile(
+        name="sales",
+        query_terms="pricing plans cost per seat enterprise billing",
+        positive_terms=(
+            "pricing",
+            "price",
+            "plan",
+            "plans",
+            "seat",
+            "per user",
+            "per month",
+            "billing",
+            "tier",
+            "enterprise",
+            "quote",
+            "discount",
+            "free plan",
+            "annual",
+        ),
+        url_hints=("/pricing", "/plans", "/billing", "/enterprise"),
+    ),
+    "security": RoleProfile(
+        name="security",
+        query_terms="security breach CVE vulnerability SOC2 compliance",
+        positive_terms=(
+            "security",
+            "breach",
+            "breaches",
+            "vulnerability",
+            "vulnerabilities",
+            "cve",
+            "advisory",
+            "incident",
+            "soc 2",
+            "soc2",
+            "iso 27001",
+            "compliance",
+            "encryption",
+            "trust",
+            "disclosure",
+            "audit",
+        ),
+        url_hints=("/security", "/trust", "/compliance", "/advisories", "nvd.nist.gov", "cve"),
+    ),
+    "engineering": RoleProfile(
+        name="engineering",
+        query_terms="API documentation rate limits SDK reference",
+        positive_terms=(
+            "api",
+            "rate limit",
+            "rate limits",
+            "requests per",
+            "quota",
+            "endpoint",
+            "endpoints",
+            "sdk",
+            "reference",
+            "documentation",
+            "webhook",
+            "authentication",
+            "developer",
+            "latency",
+            "http",
+        ),
+        url_hints=("/docs", "/api", "/developer", "/reference", "docs.", "developer."),
+    ),
+}
+
+
+def get_role_profile(role: str) -> RoleProfile | None:
+    """Return normalized role profile if known."""
+    return ROLE_PROFILES.get(role.strip().lower())
+
+
+def expand_query_for_role(query: str, role: str) -> str:
+    """Expand a user query with role-specific search terms without mutating raw query."""
+    cleaned_role = role.strip().lower()
+    if not cleaned_role:
+        return query
+    profile = get_role_profile(cleaned_role)
+    if profile is not None:
+        return f"{query} {cleaned_role} {profile.query_terms}"
+    return f"{query} {cleaned_role}"
+
+
+def score_role_fit(role: str, *, url: str, title: str, snippet: str) -> tuple[float, list[str]]:
+    """Score how well a candidate result matches the requested role (0.0 to 1.0)."""
+    cleaned_role = role.strip().lower()
+    if not cleaned_role:
+        return 0.0, []
+
+    haystack = f"{title} {snippet}".lower()
+    url_lower = url.lower()
+    profile = get_role_profile(cleaned_role)
+    if profile is None:
+        matched = [cleaned_role] if cleaned_role in haystack or cleaned_role in url_lower else []
+        return (0.35 if matched else 0.0), matched
+
+    matched_terms: list[str] = []
+    score = 0.0
+
+    for term in profile.positive_terms:
+        if re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", haystack):
+            matched_terms.append(term)
+            score += 0.14
+
+    for hint in profile.url_hints:
+        if hint in url_lower:
+            matched_terms.append(hint)
+            score += 0.22
+
+    # Slight penalty when a page strongly signals a different role and lacks ours.
+    if not matched_terms:
+        for other_name, other_profile in ROLE_PROFILES.items():
+            if other_name == profile.name:
+                continue
+            if any(hint in url_lower for hint in other_profile.url_hints):
+                score -= 0.15
+                break
+
+    return round(min(max(score, -0.2), 1.0), 2), list(dict.fromkeys(matched_terms))

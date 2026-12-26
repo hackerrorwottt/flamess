@@ -84,7 +84,8 @@
     }
 
     input[type="text"],
-    input[type="url"] {
+    input[type="url"],
+    select {
       flex: 1 1 280px;
       background: var(--panel-alt);
       color: var(--text);
@@ -93,6 +94,31 @@
       padding: 11px 14px;
       font-size: 0.96rem;
       outline: none;
+    }
+
+    select.compact {
+      flex: 0 0 170px;
+    }
+
+    .roles-grid {
+      display: none;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .role-col {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .role-item {
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+      margin-top: 8px;
+      font-size: 0.86rem;
     }
 
     input:focus {
@@ -272,10 +298,27 @@
       <h2 class="section-title">Search Web Evidence</h2>
       <form id="search-form" class="row">
         <input id="search-query" type="text" placeholder="Ask a factual question (e.g., What is the default port for PostgreSQL?)" required />
+        <select id="search-role" class="compact" aria-label="Agent Role">
+          <option value="">Any Role</option>
+          <option value="engineering">Engineering</option>
+          <option value="sales">Sales</option>
+          <option value="security">Security</option>
+        </select>
         <button id="search-btn" type="submit">Search</button>
       </form>
       <div id="search-status" class="status-line"></div>
       <div id="search-error" class="error-banner" role="alert"></div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Role-Aware Find (Sales vs Security vs Engineering)</h2>
+      <form id="roles-form" class="row">
+        <input id="roles-query" type="text" placeholder="Vendor or topic (e.g., Stripe)" required />
+        <button id="roles-btn" type="submit" class="secondary">Compare 3 Roles</button>
+      </form>
+      <div id="roles-status" class="status-line"></div>
+      <div id="roles-error" class="error-banner" role="alert"></div>
+      <div id="roles-grid" class="roles-grid"></div>
     </section>
 
     <section class="card">
@@ -465,8 +508,67 @@
     document.getElementById("search-form").addEventListener("submit", (event) => {
       event.preventDefault();
       const query = document.getElementById("search-query").value.trim();
+      const role = document.getElementById("search-role").value;
       if (!query) return;
-      callApi("search", "/search", { query });
+      callApi("search", "/search", { query, role });
+    });
+
+    document.getElementById("roles-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const query = document.getElementById("roles-query").value.trim();
+      if (!query) return;
+      const grid = document.getElementById("roles-grid");
+      setLoading("roles", true, "Comparing sales, security, and engineering...");
+      try {
+        const roles = ["sales", "security", "engineering"];
+        const responses = await Promise.all(
+          roles.map((role) =>
+            fetch("/find", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ query, role }),
+            }).then(async (r) => {
+              const body = await r.json();
+              if (!r.ok) throw new Error(body.detail || "HTTP " + r.status);
+              return { role, data: body };
+            })
+          )
+        );
+        grid.textContent = "";
+        for (const entry of responses) {
+          const col = document.createElement("div");
+          col.className = "role-col";
+          const hdr = document.createElement("div");
+          hdr.className = "label";
+          hdr.textContent = entry.role.toUpperCase() + " (" + entry.data.results.length + ")";
+          col.appendChild(hdr);
+          for (const item of entry.data.results) {
+            const box = document.createElement("div");
+            box.className = "role-item";
+            const a = document.createElement("a");
+            a.className = "source-link";
+            if (isSafeHttpUrl(item.url)) a.href = item.url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = item.title || item.url;
+            const meta = document.createElement("div");
+            meta.style.color = "var(--muted)";
+            meta.textContent = "date: " + item.date + " | trust: " + item.trust_score;
+            const fit = document.createElement("div");
+            fit.textContent = item.why_it_fits;
+            box.appendChild(a);
+            box.appendChild(meta);
+            box.appendChild(fit);
+            col.appendChild(box);
+          }
+          grid.appendChild(col);
+        }
+        grid.style.display = "grid";
+        setLoading("roles", false, "Loaded 3 role lists.");
+      } catch (err) {
+        setLoading("roles", false, "");
+        showError("roles", "Request failed: " + (err && err.message ? err.message : String(err)));
+      }
     });
 
     document.getElementById("verify-form").addEventListener("submit", (event) => {

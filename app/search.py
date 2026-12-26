@@ -294,6 +294,7 @@ async def search_tavily(
     query: str,
     *,
     freshness: str = "",
+    max_results: int | None = None,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> list[SearchHit]:
@@ -302,10 +303,11 @@ async def search_tavily(
     if not cfg.search_api_key:
         raise RuntimeError("SEARCH_API_KEY is not configured in .env")
 
+    target_count = max_results or cfg.max_search_results
     payload: dict[str, object] = {
         "api_key": cfg.search_api_key,
         "query": query,
-        "max_results": cfg.max_search_results,
+        "max_results": target_count,
         "search_depth": "basic",
         "include_answer": False,
         "include_raw_content": False,
@@ -336,7 +338,7 @@ async def search_tavily(
                     score=score,
                 )
             )
-        return hits[: cfg.max_search_results]
+        return hits[:target_count]
 
     if client is not None:
         return await _post(client)
@@ -349,6 +351,7 @@ async def search_tavily(
 async def search_and_fetch(
     query: str,
     *,
+    search_query: str | None = None,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
@@ -357,7 +360,7 @@ async def search_and_fetch(
     cfg = settings or load_settings()
 
     async def _run(active_client: httpx.AsyncClient) -> SearchFetchResult:
-        hits = await search_tavily(query, settings=cfg, client=active_client)
+        hits = await search_tavily(search_query or query, settings=cfg, client=active_client)
         urls = [hit.url for hit in hits]
         # /search must never fetch private/local addresses or /test-injection.
         pages, skipped = await fetch_pages_parallel(

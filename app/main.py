@@ -24,6 +24,7 @@ from app.ranker import (
     score_chunks,
     tokenize_for_bm25,
 )
+from app.roles import expand_query_for_role, score_role_fit
 from app.search import (
     SearchHit,
     fetch_pages_parallel,
@@ -75,6 +76,7 @@ class SearchRequest(BaseModel):
     """Request body for POST /search."""
 
     query: str = Field(..., min_length=1, max_length=500)
+    role: str = Field(default="", max_length=100)
 
 
 class VerifyRequest(BaseModel):
@@ -219,8 +221,14 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
+    expanded_query = expand_query_for_role(payload.query, payload.role)
     try:
-        fetch_result = await search_and_fetch(payload.query, settings=cfg, client=client)
+        fetch_result = await search_and_fetch(
+            payload.query,
+            search_query=expanded_query,
+            settings=cfg,
+            client=client,
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -239,7 +247,8 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         if doc.clean_text.strip():
             page_inputs.append(PageInput(url=page.final_url, title=doc.title, clean_text=doc.clean_text))
 
-    top_chunks = rank_chunks(payload.query, page_inputs, top_k=5)
+    rank_query = expanded_query if payload.role.strip() else payload.query
+    top_chunks = rank_chunks(rank_query, page_inputs, top_k=5)
     if not top_chunks:
         latency_ms = int((time.perf_counter() - started) * 1000)
         warnings.append("No usable page content could be extracted from search results.")
@@ -359,14 +368,23 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
 
     trust_score = round(min(max(score, 0.0), 1.0), 2)
 
+    role_score, role_matches = score_role_fit(
+        role,
+        url=hit.url,
+        title=hit.title,
+        snippet=hit.snippet,
+    )
+
     query_terms = set(tokenize_for_bm25(f"{query} {role}"))
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
     overlap = sorted(query_terms & hit_terms)
     fit_parts: list[str] = []
-    if overlap:
-        fit_parts.append(f"matches terms ({', '.join(overlap[:5])})")
     if role.strip():
         fit_parts.append(f"role={role.strip()}")
+    if role_matches:
+        fit_parts.append(f"role signals ({', '.join(role_matches[:4])})")
+    if overlap:
+        fit_parts.append(f"matches terms ({', '.join(overlap[:5])})")
     if freshness.strip():
         fit_parts.append(f"freshness={freshness.strip()}")
     if hit.snippet:
@@ -381,7 +399,7 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         trust_explanation=", ".join(reasons),
         why_it_fits="; ".join(fit_parts) if fit_parts else "Search result for query",
     )
-    sort_key = hit.score + trust_score
+    sort_key = (role_score * 1.5) + hit.score + trust_score
     return sort_key, item
 
 
@@ -444,11 +462,13 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    search_query = f"{payload.query} {payload.role}".strip() if payload.role.strip() else payload.query
+    search_query = expand_query_for_role(payload.query, payload.role)
+    candidate_limit = 10 if payload.role.strip() else cfg.max_search_results
     try:
         hits = await search_tavily(
             search_query,
             freshness=payload.freshness,
+            max_results=candidate_limit,
             settings=cfg,
             client=client,
         )
@@ -465,10 +485,13 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
         for hit in safe_hits
     ]
     scored_items.sort(key=lambda pair: pair[0], reverse=True)
+    final_items = [item for _, item in scored_items]
+    if payload.role.strip():
+        final_items = final_items[:3]
 
     latency_ms = int((time.perf_counter() - started) * 1000)
     return FindResponse(
-        results=[item for _, item in scored_items],
+        results=final_items,
         warnings=list(dict.fromkeys(warnings)),
         latency_ms=latency_ms,
     )
