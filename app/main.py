@@ -755,21 +755,29 @@ def _looks_like_balance_sheet_table(text: str) -> bool:
     return asset_signals >= 3
 
 
+_TABLE_BOILERPLATE_ROW_RE = re.compile(
+    r"^(?:\(?\$?\s*in\s+(?:millions|thousands|billions)\b.*|at\s+(?:december|june|march|september)\s+\d+.*|(?:years?|months?)\s+ended\b.*|for\s+the\s+years?\s+ended\b.*|\d{4}\s*\|\s*\d{4}.*)$",
+    re.IGNORECASE,
+)
+
+
 def _derive_slice_title(
     chunk: TextChunk,
     doc_title: str,
     *,
     force_preview: bool = False,
+    drop_repeated_prefix: bool = False,
     max_len: int = 200,
     kind: str = "section",
 ) -> str:
-    """Derive a descriptive outline title when semantic headings are generic, missing, or misleading."""
+    """Derive a descriptive outline title when semantic headings are generic, missing, or repeated."""
     raw = chunk.heading.lstrip("# ").strip()
     doc_clean = doc_title.strip().lower()
     is_balance_sheet = kind == "table" and _looks_like_balance_sheet_table(chunk.text)
     if is_balance_sheet and "balance sheet" not in raw.lower() and "financial position" not in raw.lower():
         raw = "Balance Sheet"
         force_preview = True
+        drop_repeated_prefix = False
     is_generic = (
         not raw
         or raw.lower() in {"(intro)", "document", "10-k", "10-q", "table of contents", doc_clean}
@@ -788,8 +796,12 @@ def _derive_slice_title(
         if stripped.startswith("|"):
             cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip() and not set(c.strip()) <= {"-"}]
             if cells:
-                table_lines.append(" | ".join(cells[:4]))
+                row_preview = " | ".join(cells[:4])
+                if not _TABLE_BOILERPLATE_ROW_RE.match(row_preview):
+                    table_lines.append(row_preview)
         else:
+            if kind == "table" and _TABLE_BOILERPLATE_ROW_RE.match(stripped):
+                continue
             body_lines.append(stripped)
         if len(table_lines) >= 2 and kind == "table":
             break
@@ -799,6 +811,8 @@ def _derive_slice_title(
 
     chosen_lines = table_lines[:2] if (kind == "table" and table_lines) else (body_lines or table_lines)[:2]
     preview = " — ".join(chosen_lines).strip()
+    if drop_repeated_prefix and preview:
+        return preview[:max_len]
     if raw and (force_preview or re.fullmatch(r"page\s+\d+", raw, re.IGNORECASE)) and preview:
         prefix = raw if len(raw) <= 32 else raw[:29] + "..."
         return f"{prefix}: {preview}"[:max_len]
@@ -1417,6 +1431,10 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                         force_preview=(
                             heading_counts.get(h_low, 0) >= 3
                             or (c_kind == "table" and not heading_matches_query)
+                        ),
+                        drop_repeated_prefix=(
+                            heading_counts.get(h_low, 0) >= 3
+                            and not bool(re.fullmatch(r"page\s+\d+", h_low))
                         ),
                         max_len=68,
                         kind=c_kind,
