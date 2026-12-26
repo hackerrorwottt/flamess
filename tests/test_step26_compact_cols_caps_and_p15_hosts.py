@@ -30,7 +30,7 @@ def test_compact_table_drops_all_empty_columns_and_keeps_header_separator() -> N
 
 
 def test_adaptive_inspect_caps_keep_small_docs_tight_and_large_docs_deep() -> None:
-    assert AGENT_INSPECT_MAX_SLICES == 10
+    assert AGENT_INSPECT_MAX_SLICES == 8
     assert AGENT_INSPECT_LARGE_DOC_MAX_SLICES == 20
 
 
@@ -46,5 +46,17 @@ def test_practice15_logged_error_hosts_filtered() -> None:
         "https://footballsee.com/fifa-world-cup-2018",
         "https://ptacts.uspto.gov/ptacts/doc",
         "https://dsc.duq.edu/cgi/viewcontent.cgi",
+        "https://nobel-laurets.vercel.app/api",
+        "https://baike.baidu.com/item/foo",
+        "https://prepp.in/news/bar",
+        "https://digital-classroom.nma.gov.au/resource",
     ):
         assert is_wrapper_or_meta_url(bad) is True, bad
+
+
+def test_compact_table_strips_trailing_footnote_glyphs() -> None:
+    rows = "\n".join(f"| {i} | Country {i} ‡ | {30 - i} | {i} | {i} | {30 + i} |" for i in range(1, 38))
+    raw = f"## Medal table\n| Rank | NOC | Gold | Silver | Bronze | Total |\n| --- | --- | --- | --- | --- | --- |\n{rows}\n| 4 | Australia * | 16 | 25 | 17 | 58 |"
+    compact = _compact_agent_open_content(raw)
+    assert "|4|Australia|16|25|17|58|" in compact
+    assert "‡" not in compact

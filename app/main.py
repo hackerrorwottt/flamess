@@ -65,7 +65,7 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 10
+AGENT_INSPECT_MAX_SLICES = 8
 AGENT_INSPECT_LARGE_DOC_MAX_SLICES = 20
 _logger = logging.getLogger("uvicorn.error")
 
@@ -89,7 +89,7 @@ def _compact_agent_open_content(text: str) -> str:
             rs = raw_lines[i].strip()
             if not (rs.startswith("|") and rs.endswith("|")):
                 break
-            cells = [c.strip() for c in rs.strip("|").split("|")]
+            cells = [re.sub(r"\s+[‡†*]+$", "", c.strip()) for c in rs.strip("|").split("|")]
             is_sep = bool(cells) and all(set(c) <= {"-", ":"} for c in cells if c)
             tbl_rows.append((cells, is_sep))
             i += 1
@@ -1341,10 +1341,10 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
         agent_results = [
             {
                 "url": item.url,
-                "title": item.title[:52],
+                "title": item.title[:44],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:16],
+                "why": item.why_it_fits[:12],
             }
             for item in final_items[:limit]
         ]
@@ -1427,7 +1427,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             )
 
         slice_cap = AGENT_INSPECT_LARGE_DOC_MAX_SLICES if len(chunks) >= 80 else AGENT_INSPECT_MAX_SLICES
-        title_cap = 68 if len(chunks) >= 80 else 52
+        title_cap = 68 if len(chunks) >= 80 else 44
         top_chunks = chunks[:slice_cap]
         heading_counts: dict[str, int] = {}
         for chunk in top_chunks:
