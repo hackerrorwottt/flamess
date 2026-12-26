@@ -465,7 +465,15 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     full_query_set = set(query_tokens)
     query_lower = " ".join(query_tokens)
     tabular_query = bool(full_query_set & TABULAR_QUERY_TERMS)
+    asks_balance_sheet = "balance" in full_query_set and ("sheet" in full_query_set or "sheets" in full_query_set)
     asks_for_changes = any(w in full_query_set for w in ("change", "changes", "reallocat", "reallocation", "stripped", "doping"))
+    if asks_balance_sheet and any("statement of financial position" in c.text.lower() for c in chunks):
+        # Match full GAAP balance sheet statement heading without pulling narrative MD&A "Financial Position" sections.
+        syn_tokens = [_light_stem("statement"), _light_stem("financial"), _light_stem("position")]
+        if all(st not in bm25_query_tokens for st in syn_tokens):
+            bm25_query_tokens = [*bm25_query_tokens, *syn_tokens]
+            scores = [float(s) for s in bm25.get_scores(bm25_query_tokens)]
+            query_set = set(bm25_query_tokens)
     asks_for_dissent = any(w in full_query_set for w in ("dissent", "dissenting", "concur", "concurring", "separate"))
     asks_for_release = any(w in full_query_set for w in ("release", "released", "date", "when", "notes", "announced", "version"))
     adjusted_scores: list[float] = []
@@ -532,7 +540,9 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
                 chunk_low = chunk.text.lower()
                 bs_hits = sum(1 for marker in balance_sheet_markers if marker in chunk_low)
                 if bs_hits >= 3:
-                    bonus *= 1.45
+                    bonus *= 2.25 if (asks_balance_sheet and bs_hits >= 4) else 1.45
+                if asks_balance_sheet and "statement of financial position" in chunk_low:
+                    bonus *= 1.50
                 if any(kw in clean_heading for kw in ("medal table", "state rankings", "population by state", "balance sheet", "financial position")):
                     bonus *= 1.30
         if not asks_for_changes and any(p in clean_heading for p in ("changes in medal", "reallocation", "stripped")):
