@@ -21,16 +21,20 @@ AI agents fail when searching the web with human-oriented tools:
 
 ```text
 app/
-├── main.py      # FastAPI routes: /, /health, /test-injection, /search, /verify, /find, /inspect, /open
+├── main.py      # FastAPI routes: /, /health, /test-injection, /test-locked, /search, /verify, /find, /inspect, /open, /watch
 ├── config.py    # .env configuration loader (SEARCH_API_KEY, LLM_API_KEY, timeouts)
-├── search.py    # Tavily search client, SSRF/redirect URL safety, parallel httpx fetch
-├── extract.py   # HTML cleaning, hidden/white-on-white removal, prompt-injection warnings
-├── ranker.py    # Heading chunker, BM25 + official-docs boost, token estimator, verbatim check
-└── llm.py       # Gemini client: untrusted-data answer pass + separate verification pass
+├── search.py    # Tavily client, SSRF/redirect URL safety, site-scoped cookies, parallel fetch
+├── extract.py   # HTML & multi-column PDF cleaning, tables/charts, hidden/white-on-white removal, dates, replaced/locked detection
+├── ranker.py    # Heading chunker, BM25 + official-docs/freshness/quality scoring, verbatim check
+├── roles.py     # Role query expansion and intent scoring (sales, security, engineering)
+├── spam.py      # Affiliate/listicle/duplicate detection preserving good small sites
+├── cache.py     # In-memory TTL cache with SHA-256 cookie keying
+├── watch.py     # In-memory watched-page snapshot store and section diffing
+└── llm.py       # Gemini client: untrusted-data answer pass + separate verification pass + 429/503 retries
 static/
 └── index.html   # Plain dark-mode HTML/CSS/JS demo (textContent-only rendering)
 eval.py          # Live 15-question evaluation runner
-tests/           # 39 unit & end-to-end tests
+tests/           # 51 unit & end-to-end tests
 ```
 
 ## Setup
@@ -57,18 +61,34 @@ tests/           # 39 unit & end-to-end tests
 
 ## API
 
-### Core Endpoints
-- `GET /` — Plain dark-mode demo UI comparing full-page tokens vs returned tokens and testing `/verify` against `/test-injection`.
+### Core & Monitoring Endpoints
+- `GET /` — Plain dark-mode demo UI comparing full-page tokens vs returned tokens, role comparison, `/inspect` + `/open`, `/watch`, and `/verify` against `/test-injection` and `/test-locked`.
 - `GET /health` — Service liveness and key configuration status.
 - `GET /test-injection` — Local HTML fixture containing hidden CSS, `aria-hidden`, `hidden`, HTML comment, and white-on-white injections.
-- `POST /search` (`{"query": "..."}`) — Searches Tavily, fetches top 5 public URLs in parallel (skipping timeouts/blocks/unsafe URLs), extracts, chunks with BM25, answers and verifies with Gemini (`gemini-3.5-flash-lite`), and returns:
-  `{ "answer", "passage", "url", "verdict", "warnings", "tokens_before", "tokens_after", "latency_ms" }`.
-- `POST /verify` (`{"claim": "...", "url": "..."}`) — Verifies a claim against a target URL (allows `/test-injection`, blocks other local/private URLs).
+- `GET /test-locked` — Local login-walled fixture returning `"Sign in to continue"` unless a valid local session cookie is sent.
+- `POST /search` (`{"query": "...", "role": "", "use_cache": true}`) — Searches Tavily, fetches top public URLs in parallel (skipping timeouts/blocks/unsafe/locked URLs), extracts, chunks with BM25 (official docs + freshness + anti-spam), answers and verifies with Gemini (`gemini-3.5-flash-lite`), and returns:
+  `{ "answer", "passage", "url", "verdict", "warnings", "tokens_before", "tokens_after", "latency_ms", "locked", "source_date", "replaced", "cached" }`.
+- `POST /verify` (`{"claim": "...", "url": "...", "cookie": ""}`) — Verifies a claim against a target URL (allows `/test-injection` and `/test-locked`, blocks other local/private URLs; cookies are scoped strictly to the initial host and never sent to redirects or Gemini).
+- `POST /watch` (`{"url": "...", "cookie": ""}`) & `GET /watch` — Monitors a public URL and reports added, removed, and modified sections.
 
 ### Provisional Live-Benchmark Endpoints
-- `POST /find` (`{"query": "...", "role": "", "freshness": ""}`) — Returns ranked public links with `date` (`"unknown"` if absent), `trust_score`, `trust_explanation`, and `why_it_fits`.
-- `POST /inspect` (`{"url": "...", "query": ""}`) — Returns heading/table `outline` (`slice_id`, `heading`, `kind`, `token_count`, `relevance_score`) and `warnings` without the page body.
-- `POST /open` (`{"url": "...", "slice_id": "..."}`) — Returns only the requested section or table slice.
+- `POST /find` (`{"query": "...", "role": "", "freshness": ""}`) — Returns ranked public links with `date` (`"unknown"` if absent), `trust_score`, `trust_explanation`, `why_it_fits`, `replaced`, and `spam_flagged` (returning top 3 differentiated results when `role` is specified).
+- `POST /inspect` (`{"url": "...", "query": "", "cookie": "", "use_cache": true}`) — Returns heading/table/chart `outline` (`slice_id`, `heading`, `kind`, `token_count`, `relevance_score`), `warnings`, `locked`, and `cached` without the page body.
+- `POST /open` (`{"url": "...", "slice_id": "...", "cookie": "", "use_cache": true}`) — Returns only the requested section, table, or chart slice.
+
+## Hack the Flame 2.0 Blocker Coverage
+
+| # | Blocker | Status | Proof | Demo Steps |
+| :- | :--- | :--- | :--- | :--- |
+| 1 | Whole page comes back (`>= 70%` token reduction, exact answer) | **solved** | `eval.py`: **15/15 (100%)**, **99.78%** avg tokens saved (`0` under `70%`); `test_step4_ranker.py`, `test_step5_end_to_end.py` | Search any factual query at `http://127.0.0.1:8000/` and inspect `Full-Page Tokens` vs `Returned Tokens` |
+| 2 | Link doesn't back the claim (exact backing sentence; drop unbacked) | **solved** | Separate Gemini `verify_claim` + verbatim `sentence_exists_in_chunks`; unsupported `#12`–`#15` dropped cleanly in `eval.py` | Click **Test True Claim (120)** vs **Test False Claim (1200)** in the UI |
+| 3 | Pages can give orders (planted instructions never reach LLM) | **solved** | `extract.py` strips comments, hidden/CSS-hidden, white-on-white, `<nav>`/`<footer>` before `<untrusted_sources>` prompting (`test_step3.py`, live `/verify`) | Click **Test True Claim (120)** against `/test-injection` and check flagged warnings |
+| 4 | Locked pages look empty (plainly report blocked; site-scoped local cookie) | **solved** | `detect_locked_page` + `401`/`403` handling + exact-host cookie scoping stripped on redirects & never sent to LLM (`test_step11_locked_pages.py`, live `/test-locked`) | Click **Test Locked Page** without cookie (`locked`), then enter `session=valid-local-session` and click again |
+| 5 | Old pages win (newest correct source first with date; replaced marked) | **solved** | `extract_published_date` + `detect_replaced_text` + freshness ranking (`test_step13_freshness.py`, live Tailwind v4 query `source_date: 2026-08-12`) | Search `"How do I install Tailwind CSS v4 with Vite?"` and inspect `Source Date` / `REPLACED` badge |
+| 6 | Spam looks like an answer (original rises, spam sinks, small sites stay) | **solved** | `app/spam.py` penalizes listicles/affiliates/duplicate shingles and boosts empirical writeups (`test_step15_spam.py`, live `/find` surfacing `johal.in` & indie `dev.to` at `0.8` trust) | POST `/find` `"Which job queue should we use for 10000 small jobs a day"` or view trust explanations in UI |
+| 7 | Charts and tables get lost (tables, multi-column PDFs, charts) | **partial** | HTML `colspan`/header/caption tables, SVG/canvas/figcaption charts, and `PyMuPDF` multi-column PDFs + PDF tables pass (`test_step12_charts_tables_pdf.py`, live `/inspect`); **raster PNG/JPEG chart images without alt/caption text are not OCR'd** | Use **Inspect Outline & Open Slice** in UI on `https://domainlimits.com/learn/maximum-url-length.html` or a public PDF |
+| 8 | Every lookup takes the slow road (`3x` faster + watched page diffs) | **solved** | `app/cache.py` TTL cache sped up live `/inspect` (`374 ms → 20 ms`, **18.7x**) and `/search` (`11418 ms → 1 ms`); `POST /watch` diffs sections (`test_step14_speed_and_watch.py`, live `/watch`) | Run **Watch Page for Changes** twice on a public URL or repeat a search to see `(cached)` |
+| 9 | Everyone gets the same results (`sales`, `security`, `engineering` top-3) | **solved** | `app/roles.py` gives 3 disjoint top-3 lists in `test_step10_roles.py` and live `/find` for `"Stripe"` (`docs.stripe.com/.../pricing-models`, `vendortrustindex.com` / `cve.imfht.com`, `docs.stripe.com/rate-limits`) | Enter `"Stripe"` in **Role-Aware Find** in UI and click **Compare 3 Roles** |
 
 ## Live Evaluation Results (`eval.py`)
 
