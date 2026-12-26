@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 import httpx
 from pydantic import BaseModel, Field
 
+from app.cache import search_response_cache
 from app.config import Settings, load_settings
-from app.extract import ExtractedDocument, detect_injection_warnings, extract_page
+from app.extract import (
+    ExtractedDocument,
+    detect_injection_warnings,
+    detect_replaced_text,
+    extract_fetched_page,
+    extract_page,
+)
 from app.llm import RateLimitError, answer_from_chunks, verify_claim
 from app.ranker import (
     PageInput,
@@ -24,6 +32,8 @@ from app.ranker import (
     score_chunks,
     tokenize_for_bm25,
 )
+from app.roles import expand_query_for_role, score_role_fit
+from app.spam import assess_source_quality
 from app.search import (
     SearchHit,
     fetch_pages_parallel,
@@ -31,6 +41,7 @@ from app.search import (
     search_and_fetch,
     search_tavily,
 )
+from app.watch import check_and_update_watch, list_watched_urls
 
 app = FastAPI(
     title="Evidence Search",
@@ -75,6 +86,8 @@ class SearchRequest(BaseModel):
     """Request body for POST /search."""
 
     query: str = Field(..., min_length=1, max_length=500)
+    role: str = Field(default="", max_length=100)
+    use_cache: bool = True
 
 
 class VerifyRequest(BaseModel):
@@ -82,6 +95,7 @@ class VerifyRequest(BaseModel):
 
     claim: str = Field(..., min_length=1, max_length=1000)
     url: str = Field(..., min_length=1, max_length=2048)
+    cookie: str = Field(default="", max_length=4096)
 
 
 class EvidenceResponse(BaseModel):
@@ -95,6 +109,10 @@ class EvidenceResponse(BaseModel):
     tokens_before: int
     tokens_after: int
     latency_ms: int
+    locked: bool = False
+    source_date: str = "unknown"
+    replaced: bool = False
+    cached: bool = False
 
 
 class FindRequest(BaseModel):
@@ -114,6 +132,8 @@ class FindResultItem(BaseModel):
     trust_score: float
     trust_explanation: str
     why_it_fits: str
+    replaced: bool = False
+    spam_flagged: bool = False
 
 
 class FindResponse(BaseModel):
@@ -129,14 +149,16 @@ class InspectRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=2048)
     query: str = Field(default="", max_length=500)
+    cookie: str = Field(default="", max_length=4096)
+    use_cache: bool = True
 
 
 class OutlineSlice(BaseModel):
-    """Single heading/table slice summary in POST /inspect."""
+    """Single heading/table/chart slice summary in POST /inspect."""
 
     slice_id: str
     heading: str
-    kind: Literal["section", "table"]
+    kind: Literal["section", "table", "chart"]
     token_count: int
     relevance_score: float
 
@@ -150,6 +172,8 @@ class InspectResponse(BaseModel):
     warnings: list[str]
     tokens_before: int
     latency_ms: int
+    locked: bool = False
+    cached: bool = False
 
 
 class OpenRequest(BaseModel):
@@ -157,19 +181,43 @@ class OpenRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=2048)
     slice_id: str = Field(..., min_length=1, max_length=128)
+    cookie: str = Field(default="", max_length=4096)
+    use_cache: bool = True
 
 
 class OpenResponse(BaseModel):
-    """Single requested section or table returned by POST /open."""
+    """Single requested section, table, or chart returned by POST /open."""
 
     url: str
     slice_id: str
     heading: str
-    kind: Literal["section", "table"]
+    kind: Literal["section", "table", "chart"]
     content: str
     warnings: list[str]
     tokens_before: int
     tokens_after: int
+    latency_ms: int
+    cached: bool = False
+
+
+class WatchRequest(BaseModel):
+    """Request body for POST /watch."""
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    cookie: str = Field(default="", max_length=4096)
+
+
+class WatchResponse(BaseModel):
+    """Diff report for a watched URL."""
+
+    url: str
+    status: str
+    changed: bool
+    added: list[str]
+    removed: list[str]
+    modified: list[dict[str, str]]
+    warnings: list[str]
+    checked_at: str
     latency_ms: int
 
 
@@ -212,6 +260,41 @@ def test_injection() -> HTMLResponse:
     return HTMLResponse(content=TEST_INJECTION_HTML)
 
 
+@app.get("/test-locked", response_class=HTMLResponse)
+def test_locked(request: Request) -> HTMLResponse:
+    """Serve a login-walled shell unless a valid local session cookie is provided."""
+    if request.cookies.get("session") == "valid-local-session":
+        return HTMLResponse(
+            content="""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Team Thread</title></head>
+<body>
+  <main>
+    <h1>Release Thread</h1>
+    <p>Alice replied: Ship the release after the rate-limit test passes.</p>
+  </main>
+</body>
+</html>
+"""
+        )
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sign in</title></head>
+<body>
+  <main>
+    <h1>Private Thread</h1>
+    <p>Sign in to continue.</p>
+    <form action="/login" method="post">
+      <input type="password" name="password" />
+    </form>
+  </main>
+</body>
+</html>
+"""
+    )
+
+
 @app.post("/search", response_model=EvidenceResponse)
 async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     """Search, extract clean passages, rank via BM25, answer, and verify grounding."""
@@ -219,8 +302,25 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
+    cache_key = f"search:{payload.role.strip().lower()}:{payload.query.strip().lower()}"
+    if payload.use_cache:
+        cached_resp = search_response_cache.get(cache_key)
+        if isinstance(cached_resp, EvidenceResponse):
+            return cached_resp.model_copy(
+                update={
+                    "cached": True,
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                }
+            )
+
+    expanded_query = expand_query_for_role(payload.query, payload.role)
     try:
-        fetch_result = await search_and_fetch(payload.query, settings=cfg, client=client)
+        fetch_result = await search_and_fetch(
+            payload.query,
+            search_query=expanded_query,
+            settings=cfg,
+            client=client,
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -230,16 +330,47 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     for skipped in fetch_result.skipped:
         warnings.append(f"Skipped {skipped.url}: {skipped.reason}")
 
-    page_inputs: list[PageInput] = []
+    hit_dates = {hit.url: hit.published_date for hit in fetch_result.hits if hit.published_date}
+    extracted_pages: list[tuple[object, ExtractedDocument]] = []
     tokens_before = 0
     for page in fetch_result.pages:
-        doc = extract_page(page.html)
+        doc = extract_fetched_page(page)
         warnings.extend(doc.warnings)
         tokens_before += estimate_tokens(doc.clean_text)
+        if doc.is_locked:
+            warnings.append(f"Skipped locked page {page.final_url}: {doc.lock_reason}")
+            continue
         if doc.clean_text.strip():
-            page_inputs.append(PageInput(url=page.final_url, title=doc.title, clean_text=doc.clean_text))
+            extracted_pages.append((page, doc))
 
-    top_chunks = rank_chunks(payload.query, page_inputs, top_k=5)
+    sibling_clean_texts = [doc.clean_text for _, doc in extracted_pages]
+    page_inputs: list[PageInput] = []
+    page_meta_by_url: dict[str, tuple[str, bool]] = {}
+    for page, doc in extracted_pages:
+        resolved_date = doc.published_date or hit_dates.get(page.final_url) or hit_dates.get(page.url) or ""
+        page_meta_by_url[page.final_url] = (resolved_date or "unknown", doc.is_replaced)
+        quality = assess_source_quality(
+            url=page.final_url,
+            title=doc.title,
+            text=doc.clean_text,
+            raw_html=page.html,
+            sibling_texts=sibling_clean_texts,
+        )
+        if quality.is_spam:
+            warnings.append(f"Low-trust spam/affiliate signals on {page.final_url}: {', '.join(quality.reasons)}")
+        page_inputs.append(
+            PageInput(
+                url=page.final_url,
+                title=doc.title,
+                clean_text=doc.clean_text,
+                published_date=resolved_date,
+                is_replaced=doc.is_replaced,
+                quality_multiplier=quality.rank_multiplier,
+            )
+        )
+
+    rank_query = expanded_query if payload.role.strip() else payload.query
+    top_chunks = rank_chunks(rank_query, page_inputs, top_k=5)
     if not top_chunks:
         latency_ms = int((time.perf_counter() - started) * 1000)
         warnings.append("No usable page content could be extracted from search results.")
@@ -282,9 +413,10 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"LLM API request failed: {exc}") from exc
 
+    source_date, source_replaced = page_meta_by_url.get(final_url, ("unknown", False))
     tokens_after = estimate_tokens(final_answer) + estimate_tokens(final_passage)
     latency_ms = int((time.perf_counter() - started) * 1000)
-    return EvidenceResponse(
+    resp = EvidenceResponse(
         answer=final_answer,
         passage=final_passage,
         url=final_url,
@@ -293,11 +425,19 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        source_date=source_date,
+        replaced=source_replaced,
+        cached=False,
     )
+    if payload.use_cache:
+        search_response_cache.set(cache_key, resp)
+    return resp
 
 
-def _chunk_kind(text: str) -> Literal["section", "table"]:
-    """Classify a chunk as table when pipe-delimited rows are present."""
+def _chunk_kind(text: str) -> Literal["section", "table", "chart"]:
+    """Classify a chunk as table, chart, or section."""
+    if "[Chart]" in text:
+        return "chart"
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("|") and stripped.endswith("|"):
@@ -311,24 +451,40 @@ async def _fetch_and_extract_single(
     allow_test_injection: bool,
     cfg: Settings,
     client: httpx.AsyncClient | None,
-) -> tuple[str, ExtractedDocument]:
+    cookie_header: str = "",
+    use_cache: bool = True,
+) -> tuple[str, ExtractedDocument, bool]:
     """Fetch a single URL safely and extract clean text without hidden/injection content."""
     pages, skipped = await fetch_pages_parallel(
         [url],
         settings=cfg,
         allow_test_injection=allow_test_injection,
         client=client,
+        cookie_header=cookie_header,
+        allow_pdf=True,
+        use_cache=use_cache,
     )
     if not pages:
         reason = skipped[0].reason if skipped else "Failed to fetch URL"
-        status_code = 400 if "Disallowed" in reason or "URL" in reason or "DNS" in reason else 502
+        if "Page is locked" in reason:
+            status_code = 423
+        elif "Disallowed" in reason or "URL" in reason or "DNS" in reason:
+            status_code = 400
+        else:
+            status_code = 502
         raise HTTPException(status_code=status_code, detail=reason)
 
     page = pages[0]
-    return page.final_url, extract_page(page.html)
+    return page.final_url, extract_fetched_page(page), page.from_cache
 
 
-def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tuple[float, FindResultItem]:
+def _score_find_hit(
+    hit: SearchHit,
+    query: str,
+    role: str,
+    freshness: str,
+    sibling_snippets: list[str] | None = None,
+) -> tuple[float, FindResultItem]:
     """Compute trust score, explanation, date, and fit summary for a /find result."""
     parsed = urlparse(hit.url)
     host = parsed.hostname or ""
@@ -357,21 +513,57 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         score -= 0.15
         reasons.append("instruction-like snippet (-0.15)")
 
+    is_replaced, replaced_reason = detect_replaced_text(hit.snippet, title=hit.title)
+    if is_replaced:
+        score -= 0.25
+        reasons.append("replaced/outdated (-0.25)")
+
+    quality = assess_source_quality(
+        url=hit.url,
+        title=hit.title,
+        text=hit.snippet,
+        sibling_texts=sibling_snippets,
+    )
+    score += quality.trust_delta
+    reasons.extend(quality.reasons)
+
     trust_score = round(min(max(score, 0.0), 1.0), 2)
+
+    role_score, role_matches = score_role_fit(
+        role,
+        url=hit.url,
+        title=hit.title,
+        snippet=hit.snippet,
+    )
 
     query_terms = set(tokenize_for_bm25(f"{query} {role}"))
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
     overlap = sorted(query_terms & hit_terms)
     fit_parts: list[str] = []
-    if overlap:
-        fit_parts.append(f"matches terms ({', '.join(overlap[:5])})")
+    if quality.is_spam:
+        fit_parts.append("[SPAM/AFFILIATE]")
+    elif quality.is_original:
+        fit_parts.append("[ORIGINAL]")
+    if is_replaced:
+        fit_parts.append(f"[REPLACED] {replaced_reason}")
     if role.strip():
         fit_parts.append(f"role={role.strip()}")
+    if role_matches:
+        fit_parts.append(f"role signals ({', '.join(role_matches[:4])})")
+    if overlap:
+        fit_parts.append(f"matches terms ({', '.join(overlap[:5])})")
     if freshness.strip():
         fit_parts.append(f"freshness={freshness.strip()}")
     if hit.snippet:
         preview = " ".join(hit.snippet.split())[:140]
         fit_parts.append(preview)
+
+    freshness_bonus = 0.0
+    if not is_replaced and date_value != "unknown":
+        year_match = re.match(r"^(20\d{2})", date_value)
+        if year_match:
+            yr = int(year_match.group(1))
+            freshness_bonus = 0.25 if yr >= 2026 else (0.12 if yr == 2025 else 0.0)
 
     item = FindResultItem(
         url=hit.url,
@@ -380,8 +572,17 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         trust_score=trust_score,
         trust_explanation=", ".join(reasons),
         why_it_fits="; ".join(fit_parts) if fit_parts else "Search result for query",
+        replaced=is_replaced,
+        spam_flagged=quality.is_spam,
     )
-    sort_key = hit.score + trust_score
+    sort_key = (
+        (role_score * 1.5)
+        + hit.score
+        + trust_score
+        + freshness_bonus
+        - (0.6 if is_replaced else 0.0)
+        - (0.7 if quality.is_spam else 0.0)
+    )
     return sort_key, item
 
 
@@ -392,14 +593,29 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url_fetched, doc = await _fetch_and_extract_single(
+    final_url_fetched, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=True,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
     )
     warnings = list(doc.warnings)
     tokens_before = estimate_tokens(doc.clean_text)
+
+    if doc.is_locked:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return EvidenceResponse(
+            answer="",
+            passage="",
+            url=final_url_fetched,
+            verdict="unsupported",
+            warnings=list(dict.fromkeys(warnings)),
+            tokens_before=tokens_before,
+            tokens_after=0,
+            latency_ms=latency_ms,
+            locked=True,
+        )
 
     page_input = PageInput(url=final_url_fetched, title=doc.title, clean_text=doc.clean_text)
     top_chunks = rank_chunks(payload.claim, [page_input], top_k=5)
@@ -434,6 +650,9 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        source_date=doc.published_date or "unknown",
+        replaced=doc.is_replaced,
+        cached=from_cache,
     )
 
 
@@ -444,11 +663,13 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    search_query = f"{payload.query} {payload.role}".strip() if payload.role.strip() else payload.query
+    search_query = expand_query_for_role(payload.query, payload.role)
+    candidate_limit = 10 if payload.role.strip() else cfg.max_search_results
     try:
         hits = await search_tavily(
             search_query,
             freshness=payload.freshness,
+            max_results=candidate_limit,
             settings=cfg,
             client=client,
         )
@@ -460,15 +681,19 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
     safe_hits, skipped = await filter_safe_hits(hits, settings=cfg)
     warnings = [f"Skipped {item.url}: {item.reason}" for item in skipped]
 
+    sibling_snippets = [hit.snippet for hit in safe_hits]
     scored_items = [
-        _score_find_hit(hit, payload.query, payload.role, payload.freshness)
+        _score_find_hit(hit, payload.query, payload.role, payload.freshness, sibling_snippets)
         for hit in safe_hits
     ]
     scored_items.sort(key=lambda pair: pair[0], reverse=True)
+    final_items = [item for _, item in scored_items]
+    if payload.role.strip():
+        final_items = final_items[:3]
 
     latency_ms = int((time.perf_counter() - started) * 1000)
     return FindResponse(
-        results=[item for _, item in scored_items],
+        results=final_items,
         warnings=list(dict.fromkeys(warnings)),
         latency_ms=latency_ms,
     )
@@ -481,11 +706,13 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc = await _fetch_and_extract_single(
+    final_url, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=False,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
+        use_cache=payload.use_cache,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -514,6 +741,8 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
         warnings=list(dict.fromkeys(doc.warnings)),
         tokens_before=tokens_before,
         latency_ms=latency_ms,
+        locked=doc.is_locked,
+        cached=from_cache,
     )
 
 
@@ -524,11 +753,13 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc = await _fetch_and_extract_single(
+    final_url, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=False,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
+        use_cache=payload.use_cache,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -550,4 +781,45 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        cached=from_cache,
     )
+
+
+@app.post("/watch", response_model=WatchResponse)
+async def watch_endpoint(payload: WatchRequest) -> WatchResponse:
+    """Track a public URL and report added, removed, or modified sections since last check."""
+    started = time.perf_counter()
+    cfg = _get_settings()
+    client = _get_http_client()
+
+    # Always bypass page cache so watched pages check the live source for changes.
+    final_url, doc, _ = await _fetch_and_extract_single(
+        payload.url,
+        allow_test_injection=False,
+        cfg=cfg,
+        client=client,
+        cookie_header=payload.cookie,
+        use_cache=False,
+    )
+    page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
+    chunks = chunk_by_heading(page_input)
+    diff = check_and_update_watch(final_url, doc.clean_text, chunks)
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    return WatchResponse(
+        url=diff.url,
+        status=diff.status,
+        changed=diff.changed,
+        added=diff.added,
+        removed=diff.removed,
+        modified=diff.modified,
+        warnings=list(dict.fromkeys(doc.warnings)),
+        checked_at=diff.checked_at,
+        latency_ms=latency_ms,
+    )
+
+
+@app.get("/watch")
+def list_watches() -> dict[str, list[dict[str, str]]]:
+    """List currently watched URLs and their last checked hashes."""
+    return {"watched": list_watched_urls()}

@@ -84,7 +84,8 @@
     }
 
     input[type="text"],
-    input[type="url"] {
+    input[type="url"],
+    select {
       flex: 1 1 280px;
       background: var(--panel-alt);
       color: var(--text);
@@ -93,6 +94,31 @@
       padding: 11px 14px;
       font-size: 0.96rem;
       outline: none;
+    }
+
+    select.compact {
+      flex: 0 0 170px;
+    }
+
+    .roles-grid {
+      display: none;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .role-col {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+
+    .role-item {
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+      margin-top: 8px;
+      font-size: 0.86rem;
     }
 
     input:focus {
@@ -272,10 +298,27 @@
       <h2 class="section-title">Search Web Evidence</h2>
       <form id="search-form" class="row">
         <input id="search-query" type="text" placeholder="Ask a factual question (e.g., What is the default port for PostgreSQL?)" required />
+        <select id="search-role" class="compact" aria-label="Agent Role">
+          <option value="">Any Role</option>
+          <option value="engineering">Engineering</option>
+          <option value="sales">Sales</option>
+          <option value="security">Security</option>
+        </select>
         <button id="search-btn" type="submit">Search</button>
       </form>
       <div id="search-status" class="status-line"></div>
       <div id="search-error" class="error-banner" role="alert"></div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Role-Aware Find (Sales vs Security vs Engineering)</h2>
+      <form id="roles-form" class="row">
+        <input id="roles-query" type="text" placeholder="Vendor or topic (e.g., Stripe)" required />
+        <button id="roles-btn" type="submit" class="secondary">Compare 3 Roles</button>
+      </form>
+      <div id="roles-status" class="status-line"></div>
+      <div id="roles-error" class="error-banner" role="alert"></div>
+      <div id="roles-grid" class="roles-grid"></div>
     </section>
 
     <section class="card">
@@ -285,14 +328,42 @@
           <input id="verify-claim" type="text" placeholder="Claim to verify against the target URL" required />
           <input id="verify-url" type="url" placeholder="Target URL" required />
         </div>
+        <div class="row" style="margin-top: 10px;">
+          <input id="verify-cookie" type="password" autocomplete="off" placeholder="Optional local site cookie (never logged or sent to LLM)" />
+        </div>
         <div class="actions-row">
           <button id="verify-btn" type="submit">Verify Claim</button>
           <button id="preset-true-btn" type="button" class="secondary">Test True Claim (120)</button>
           <button id="preset-false-btn" type="button" class="secondary">Test False Claim (1200)</button>
+          <button id="preset-locked-btn" type="button" class="secondary">Test Locked Page</button>
         </div>
       </form>
       <div id="verify-status" class="status-line"></div>
       <div id="verify-error" class="error-banner" role="alert"></div>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Inspect Outline &amp; Open Table / Chart / Section Slice</h2>
+      <form id="inspect-form" class="row">
+        <input id="inspect-url" type="url" placeholder="Public HTML or PDF URL" required />
+        <input id="inspect-query" type="text" placeholder="Optional query (e.g., DNS label length)" />
+        <button id="inspect-btn" type="submit" class="secondary">Inspect Page</button>
+      </form>
+      <div id="inspect-status" class="status-line"></div>
+      <div id="inspect-error" class="error-banner" role="alert"></div>
+      <div id="inspect-outline" style="margin-top: 12px;"></div>
+      <pre id="inspect-opened" class="plain-box passage-box" style="display: none; margin-top: 12px;"></pre>
+    </section>
+
+    <section class="card">
+      <h2 class="section-title">Watch Page for Changes</h2>
+      <form id="watch-form" class="row">
+        <input id="watch-url" type="url" placeholder="Public URL to monitor for added/removed/modified sections" required />
+        <button id="watch-btn" type="submit" class="secondary">Watch / Check Changes</button>
+      </form>
+      <div id="watch-status" class="status-line"></div>
+      <div id="watch-error" class="error-banner" role="alert"></div>
+      <pre id="watch-diff" class="plain-box passage-box" style="display: none; margin-top: 12px;"></pre>
     </section>
 
     <section id="result-card" class="card result-grid" aria-live="polite">
@@ -329,6 +400,10 @@
         <div class="metric">
           <div class="label">Latency</div>
           <div id="metric-latency" class="metric-val">0 ms</div>
+        </div>
+        <div class="metric">
+          <div class="label">Source Date</div>
+          <div id="metric-date" class="metric-val">unknown</div>
         </div>
       </div>
       <div class="savings-bar-track">
@@ -368,6 +443,7 @@
       if (mode === "verify") {
         document.getElementById("preset-true-btn").disabled = active;
         document.getElementById("preset-false-btn").disabled = active;
+        document.getElementById("preset-locked-btn").disabled = active;
       }
       status.textContent = message || "";
       if (active) {
@@ -388,14 +464,18 @@
 
       const badge = document.getElementById("verdict-badge");
       const verdict = data.verdict || "unsupported";
-      badge.textContent = verdict;
+      const replacedTag = data.replaced ? " | REPLACED" : "";
+      badge.textContent = (data.locked ? "locked (" + verdict + ")" : verdict) + replacedTag;
       badge.className = "badge " + (
+        (data.locked || data.replaced) ? "unsupported" :
         verdict === "supported" ? "supported" :
         verdict === "partly supported" ? "partly" : "unsupported"
       );
 
       document.getElementById("result-answer").textContent =
-        data.answer || "(Claim dropped — no verbatim supporting sentence found.)";
+        data.locked
+          ? "(Page is locked behind a login wall. Provide a local cookie for this site to read it.)"
+          : (data.answer || "(Claim dropped — no verbatim supporting sentence found.)");
       document.getElementById("result-passage").textContent =
         data.passage || "(No supporting passage)";
 
@@ -420,7 +500,9 @@
       document.getElementById("metric-before").textContent = String(before);
       document.getElementById("metric-after").textContent = String(after);
       document.getElementById("metric-saved").textContent = savedPct.toFixed(1) + "%";
-      document.getElementById("metric-latency").textContent = String(data.latency_ms || 0) + " ms";
+      document.getElementById("metric-latency").textContent =
+        String(data.latency_ms || 0) + " ms" + (data.cached ? " (cached)" : "");
+      document.getElementById("metric-date").textContent = data.source_date || "unknown";
       document.getElementById("savings-bar").style.width = Math.min(100, savedPct).toFixed(1) + "%";
 
       const listEl = document.getElementById("warnings-list");
@@ -465,16 +547,80 @@
     document.getElementById("search-form").addEventListener("submit", (event) => {
       event.preventDefault();
       const query = document.getElementById("search-query").value.trim();
+      const role = document.getElementById("search-role").value;
       if (!query) return;
-      callApi("search", "/search", { query });
+      callApi("search", "/search", { query, role });
+    });
+
+    document.getElementById("roles-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const query = document.getElementById("roles-query").value.trim();
+      if (!query) return;
+      const grid = document.getElementById("roles-grid");
+      setLoading("roles", true, "Comparing sales, security, and engineering...");
+      try {
+        const roles = ["sales", "security", "engineering"];
+        const responses = await Promise.all(
+          roles.map((role) =>
+            fetch("/find", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ query, role }),
+            }).then(async (r) => {
+              const body = await r.json();
+              if (!r.ok) throw new Error(body.detail || "HTTP " + r.status);
+              return { role, data: body };
+            })
+          )
+        );
+        grid.textContent = "";
+        for (const entry of responses) {
+          const col = document.createElement("div");
+          col.className = "role-col";
+          const hdr = document.createElement("div");
+          hdr.className = "label";
+          hdr.textContent = entry.role.toUpperCase() + " (" + entry.data.results.length + ")";
+          col.appendChild(hdr);
+          for (const item of entry.data.results) {
+            const box = document.createElement("div");
+            box.className = "role-item";
+            const a = document.createElement("a");
+            a.className = "source-link";
+            if (isSafeHttpUrl(item.url)) a.href = item.url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = item.title || item.url;
+            const meta = document.createElement("div");
+            meta.style.color = "var(--muted)";
+            meta.textContent =
+              "date: " + item.date + " | trust: " + item.trust_score +
+              (item.spam_flagged ? " [SPAM]" : "") +
+              (item.replaced ? " [REPLACED]" : "") +
+              " (" + item.trust_explanation + ")";
+            const fit = document.createElement("div");
+            fit.textContent = item.why_it_fits;
+            box.appendChild(a);
+            box.appendChild(meta);
+            box.appendChild(fit);
+            col.appendChild(box);
+          }
+          grid.appendChild(col);
+        }
+        grid.style.display = "grid";
+        setLoading("roles", false, "Loaded 3 role lists.");
+      } catch (err) {
+        setLoading("roles", false, "");
+        showError("roles", "Request failed: " + (err && err.message ? err.message : String(err)));
+      }
     });
 
     document.getElementById("verify-form").addEventListener("submit", (event) => {
       event.preventDefault();
       const claim = verifyClaimInput.value.trim();
       const url = verifyUrlInput.value.trim();
+      const cookie = document.getElementById("verify-cookie").value.trim();
       if (!claim || !url) return;
-      callApi("verify", "/verify", { claim, url });
+      callApi("verify", "/verify", { claim, url, cookie });
     });
 
     document.getElementById("preset-true-btn").addEventListener("click", () => {
@@ -487,6 +633,100 @@
       verifyClaimInput.value = FALSE_CLAIM;
       verifyUrlInput.value = window.location.origin + "/test-injection";
       callApi("verify", "/verify", { claim: FALSE_CLAIM, url: verifyUrlInput.value });
+    });
+
+    document.getElementById("preset-locked-btn").addEventListener("click", () => {
+      const claim = "Alice replied: Ship the release after the rate-limit test passes.";
+      const url = window.location.origin + "/test-locked";
+      const cookie = document.getElementById("verify-cookie").value.trim();
+      verifyClaimInput.value = claim;
+      verifyUrlInput.value = url;
+      callApi("verify", "/verify", { claim, url, cookie });
+    });
+
+    document.getElementById("inspect-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const url = document.getElementById("inspect-url").value.trim();
+      const query = document.getElementById("inspect-query").value.trim();
+      if (!url) return;
+      const outlineEl = document.getElementById("inspect-outline");
+      const openedEl = document.getElementById("inspect-opened");
+      openedEl.style.display = "none";
+      openedEl.textContent = "";
+      setLoading("inspect", true, "Inspecting page outline...");
+      try {
+        const resp = await fetch("/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, query }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
+        outlineEl.textContent = "";
+        for (const slice of (data.outline || []).slice(0, 8)) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "secondary";
+          btn.style.margin = "4px 6px 4px 0";
+          btn.textContent = slice.slice_id + " [" + slice.kind + "] " + slice.heading + " (" + slice.token_count + " tok)";
+          btn.addEventListener("click", async () => {
+            setLoading("inspect", true, "Opening " + slice.slice_id + "...");
+            try {
+              const r2 = await fetch("/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url, slice_id: slice.slice_id }),
+              });
+              const d2 = await r2.json();
+              if (!r2.ok) throw new Error(d2.detail || "HTTP " + r2.status);
+              openedEl.textContent = d2.content;
+              openedEl.style.display = "block";
+              setLoading("inspect", false, "Opened " + d2.slice_id + " (" + d2.tokens_after + " / " + d2.tokens_before + " tokens).");
+            } catch (err2) {
+              setLoading("inspect", false, "");
+              showError("inspect", "Open failed: " + (err2 && err2.message ? err2.message : String(err2)));
+            }
+          });
+          outlineEl.appendChild(btn);
+        }
+        setLoading("inspect", false, "Found " + (data.outline || []).length + " slices (" + data.tokens_before + " tokens full page).");
+      } catch (err) {
+        setLoading("inspect", false, "");
+        showError("inspect", "Inspect failed: " + (err && err.message ? err.message : String(err)));
+      }
+    });
+
+    document.getElementById("watch-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const url = document.getElementById("watch-url").value.trim();
+      if (!url) return;
+      const diffEl = document.getElementById("watch-diff");
+      setLoading("watch", true, "Checking watched page...");
+      try {
+        const resp = await fetch("/watch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
+        const lines = [
+          "status: " + data.status + " (checked_at: " + data.checked_at + ")",
+          "added: " + (data.added.length ? data.added.join(", ") : "none"),
+          "removed: " + (data.removed.length ? data.removed.join(", ") : "none"),
+        ];
+        if (data.modified && data.modified.length) {
+          for (const mod of data.modified) {
+            lines.push("modified [" + mod.heading + "]: " + mod.before_preview + " -> " + mod.after_preview);
+          }
+        }
+        diffEl.textContent = lines.join("\n");
+        diffEl.style.display = "block";
+        setLoading("watch", false, "Watch check complete in " + data.latency_ms + " ms.");
+      } catch (err) {
+        setLoading("watch", false, "");
+        showError("watch", "Watch failed: " + (err && err.message ? err.message : String(err)));
+      }
     });
   </script>
 </body>

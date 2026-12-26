@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from app.cache import cookie_cache_key, page_cache
 from app.config import Settings, load_settings
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
@@ -19,6 +20,7 @@ ALLOWED_SCHEMES = {"http", "https"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
 ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+PDF_CONTENT_TYPES = ("application/pdf",)
 
 ResolverFn = Callable[[str, int | None], Awaitable[list[str]]]
 
@@ -46,6 +48,10 @@ class FetchedPage:
     final_url: str
     status_code: int
     html: str
+    content_type: str = "text/html"
+    content_bytes: bytes = b""
+    last_modified: str | None = None
+    from_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,9 +115,9 @@ async def _default_resolve_host_ips(host: str, port: int | None) -> list[str]:
 
 
 def _is_test_injection_url(parsed, test_injection_path: str) -> bool:
-    """Return True only when URL points to the local /test-injection fixture."""
+    """Return True only when URL points to allowed local test fixtures."""
     host = (parsed.hostname or "").rstrip(".").lower()
-    return host in LOOPBACK_HOSTS and parsed.path == test_injection_path
+    return host in LOOPBACK_HOSTS and parsed.path in {test_injection_path, "/test-locked"}
 
 
 async def validate_fetch_url(
@@ -154,12 +160,19 @@ async def validate_fetch_url(
     return parsed.geturl()
 
 
-def _is_allowed_content_type(content_type: str) -> bool:
-    """Allow HTML and plain-text responses; skip binary payloads."""
+def _normalize_mime(content_type: str) -> str:
+    """Extract lowercase mime type from Content-Type header."""
+    return content_type.split(";", 1)[0].strip().lower() if content_type else ""
+
+
+def _is_allowed_content_type(content_type: str, *, allow_pdf: bool = False) -> bool:
+    """Allow HTML and plain-text responses (and PDF when allow_pdf=True)."""
     if not content_type:
         return True
-    mime = content_type.split(";", 1)[0].strip().lower()
-    return mime in ALLOWED_CONTENT_TYPES
+    mime = _normalize_mime(content_type)
+    if mime in ALLOWED_CONTENT_TYPES:
+        return True
+    return allow_pdf and mime in PDF_CONTENT_TYPES
 
 
 async def fetch_page(
@@ -169,20 +182,46 @@ async def fetch_page(
     allow_test_injection: bool = False,
     test_injection_path: str = "/test-injection",
     resolver: ResolverFn | None = None,
+    cookie_header: str = "",
+    allow_pdf: bool = False,
+    use_cache: bool = True,
 ) -> FetchedPage:
-    """Fetch a single URL safely, validating every redirect hop."""
+    """Fetch a single URL safely, validating redirects and scoping cookies to the initial host."""
     current_url = await validate_fetch_url(
         url,
         allow_test_injection=allow_test_injection,
         test_injection_path=test_injection_path,
         resolver=resolver,
     )
+    cache_key = f"{current_url}|{int(allow_pdf)}|{cookie_cache_key(cookie_header)}"
+    if use_cache:
+        cached_page = page_cache.get(cache_key)
+        if isinstance(cached_page, FetchedPage):
+            return FetchedPage(
+                url=cached_page.url,
+                final_url=cached_page.final_url,
+                status_code=cached_page.status_code,
+                html=cached_page.html,
+                content_type=cached_page.content_type,
+                content_bytes=cached_page.content_bytes,
+                last_modified=cached_page.last_modified,
+                from_cache=True,
+            )
+
+    initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+    scoped_cookie = cookie_header.strip()
 
     for _ in range(MAX_REDIRECTS + 1):
+        current_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+        headers = {"User-Agent": "EvidenceSearchBot/0.1"}
+        # Never forward cookies to a different domain, including across redirects.
+        if scoped_cookie and current_host == initial_host:
+            headers["Cookie"] = scoped_cookie
+
         response = await client.get(
             current_url,
             follow_redirects=False,
-            headers={"User-Agent": "EvidenceSearchBot/0.1"},
+            headers=headers,
         )
         if response.status_code in {301, 302, 303, 307, 308}:
             location = response.headers.get("location")
@@ -202,17 +241,29 @@ async def fetch_page(
             )
             continue
 
+        if response.status_code in {401, 403}:
+            raise PermissionError(f"Page is locked (HTTP {response.status_code} authentication required)")
+
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
-        if not _is_allowed_content_type(content_type):
+        if not _is_allowed_content_type(content_type, allow_pdf=allow_pdf):
             raise ValueError(f"Unsupported content-type: {content_type}")
 
-        return FetchedPage(
+        mime = _normalize_mime(content_type) or "text/html"
+        is_pdf = mime in PDF_CONTENT_TYPES
+        fetched = FetchedPage(
             url=url,
             final_url=current_url,
             status_code=response.status_code,
-            html=response.text,
+            html="" if is_pdf else response.text,
+            content_type=mime,
+            content_bytes=response.content if is_pdf else b"",
+            last_modified=response.headers.get("last-modified"),
+            from_cache=False,
         )
+        if use_cache:
+            page_cache.set(cache_key, fetched)
+        return fetched
 
     raise httpx.TooManyRedirects(f"Exceeded {MAX_REDIRECTS} redirects")
 
@@ -224,6 +275,9 @@ async def fetch_pages_parallel(
     allow_test_injection: bool = False,
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
+    cookie_header: str = "",
+    allow_pdf: bool = False,
+    use_cache: bool = True,
 ) -> tuple[list[FetchedPage], list[SkippedURL]]:
     """Fetch candidate URLs in parallel, skipping blocked, unsafe, or timed-out pages."""
     cfg = settings or load_settings()
@@ -236,6 +290,9 @@ async def fetch_pages_parallel(
                 allow_test_injection=allow_test_injection,
                 test_injection_path=cfg.test_injection_path,
                 resolver=resolver,
+                cookie_header=cookie_header if len(urls) == 1 else "",
+                allow_pdf=allow_pdf,
+                use_cache=use_cache,
             )
             for url in urls
         ]
@@ -294,6 +351,7 @@ async def search_tavily(
     query: str,
     *,
     freshness: str = "",
+    max_results: int | None = None,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> list[SearchHit]:
@@ -302,10 +360,11 @@ async def search_tavily(
     if not cfg.search_api_key:
         raise RuntimeError("SEARCH_API_KEY is not configured in .env")
 
+    target_count = max_results or cfg.max_search_results
     payload: dict[str, object] = {
         "api_key": cfg.search_api_key,
         "query": query,
-        "max_results": cfg.max_search_results,
+        "max_results": target_count,
         "search_depth": "basic",
         "include_answer": False,
         "include_raw_content": False,
@@ -336,7 +395,7 @@ async def search_tavily(
                     score=score,
                 )
             )
-        return hits[: cfg.max_search_results]
+        return hits[:target_count]
 
     if client is not None:
         return await _post(client)
@@ -349,6 +408,7 @@ async def search_tavily(
 async def search_and_fetch(
     query: str,
     *,
+    search_query: str | None = None,
     settings: Settings | None = None,
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
@@ -357,7 +417,7 @@ async def search_and_fetch(
     cfg = settings or load_settings()
 
     async def _run(active_client: httpx.AsyncClient) -> SearchFetchResult:
-        hits = await search_tavily(query, settings=cfg, client=active_client)
+        hits = await search_tavily(search_query or query, settings=cfg, client=active_client)
         urls = [hit.url for hit in hits]
         # /search must never fetch private/local addresses or /test-injection.
         pages, skipped = await fetch_pages_parallel(
@@ -366,6 +426,7 @@ async def search_and_fetch(
             allow_test_injection=False,
             client=active_client,
             resolver=resolver,
+            allow_pdf=True,
         )
         return SearchFetchResult(hits=hits, pages=pages, skipped=skipped)
 

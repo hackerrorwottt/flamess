@@ -53,8 +53,15 @@ def _format_chunks_untrusted(chunks: list[TextChunk]) -> str:
     """Wrap retrieved chunks in explicit untrusted-data delimiters."""
     parts: list[str] = ["<untrusted_sources>"]
     for idx, chunk in enumerate(chunks, start=1):
-        official_tag = " (official docs)" if is_official_docs_url(chunk.url) else ""
-        parts.append(f"[Source {idx}] URL: {chunk.url}{official_tag}")
+        tags: list[str] = []
+        if is_official_docs_url(chunk.url):
+            tags.append("official docs")
+        if chunk.published_date:
+            tags.append(f"date={chunk.published_date}")
+        if chunk.is_replaced:
+            tags.append("REPLACED/OUTDATED")
+        tag_str = f" ({', '.join(tags)})" if tags else ""
+        parts.append(f"[Source {idx}] URL: {chunk.url}{tag_str}")
         if chunk.title:
             parts.append(f"Title: {chunk.title}")
         parts.append(chunk.text)
@@ -156,7 +163,7 @@ async def answer_from_chunks(
         '- "has_answer": boolean (true only if the sources directly answer the question)\n'
         '- "answer": concise direct answer string (empty string if has_answer is false)\n'
         '- "supporting_sentence": exact verbatim sentence copied from the sources that backs the answer (empty string if none)\n'
-        '- "url": exact URL of the source containing supporting_sentence (preferring an official docs source when multiple sources equally support the answer; empty string if none)\n'
+        '- "url": exact URL of the source containing supporting_sentence (preferring the newest non-replaced official docs source when multiple sources support the answer; empty string if none)\n'
     )
     data = await _call_gemini_json(prompt, settings=cfg, client=client)
     has_answer = bool(data.get("has_answer"))
