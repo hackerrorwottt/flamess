@@ -30,7 +30,7 @@ def test_compact_table_drops_all_empty_columns_and_keeps_header_separator() -> N
 
 
 def test_adaptive_inspect_caps_keep_small_docs_tight_and_large_docs_deep() -> None:
-    assert AGENT_INSPECT_MAX_SLICES == 8
+    assert AGENT_INSPECT_MAX_SLICES == 10
     assert AGENT_INSPECT_LARGE_DOC_MAX_SLICES == 20
 
 
@@ -50,6 +50,8 @@ def test_practice15_logged_error_hosts_filtered() -> None:
         "https://baike.baidu.com/item/foo",
         "https://prepp.in/news/bar",
         "https://digital-classroom.nma.gov.au/resource",
+        "https://olympics.fandom.com/wiki/2000",
+        "https://www2.sqlite.org/chronology.html",
     ):
         assert is_wrapper_or_meta_url(bad) is True, bad
 

@@ -77,6 +77,8 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "baike.baidu.com",
     "prepp.in",
     "digital-classroom.nma.gov.au",
+    "olympics.fandom.com",
+    "www2.sqlite.org",
     "supremecourtcasebriefs.com",
     "legaldesire.com",
     "oxbridgenotes.com",

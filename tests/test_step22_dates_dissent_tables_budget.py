@@ -300,7 +300,7 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert insp.status_code == 200
                 outline = insp.json()["outline"]
                 assert len(outline) <= AGENT_INSPECT_MAX_SLICES
-                assert AGENT_INSPECT_MAX_SLICES == 8
+                assert AGENT_INSPECT_MAX_SLICES == 10
                 for sl in outline:
                     assert len(sl["title"]) <= 44
 

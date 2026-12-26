@@ -65,7 +65,7 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 8
+AGENT_INSPECT_MAX_SLICES = 10
 AGENT_INSPECT_LARGE_DOC_MAX_SLICES = 20
 _logger = logging.getLogger("uvicorn.error")
 
@@ -1477,7 +1477,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             agent_warnings.append(
                 {
                     "code": "partial",
-                    "detail": f"Top {slice_cap} of {len(chunks)} slices.",
+                    "detail": f"{slice_cap}/{len(chunks)}",
                 }
             )
         response_data: dict[str, Any] = {"outline": agent_outline, "warnings": agent_warnings}
