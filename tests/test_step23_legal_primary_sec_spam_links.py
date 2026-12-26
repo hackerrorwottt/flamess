@@ -182,3 +182,77 @@ def test_listicle_cannot_be_rescued_by_we_tested_and_exhibit_13_keeps_link() -> 
         base_url="https://www.sec.gov/Archives/edgar/data/51143/000005114324000012/ibm-20231231.htm",
     )
     assert "https://www.sec.gov/Archives/edgar/data/51143/000005114324000012/ibm-20231231_d2.htm" in doc.clean_text
+
+
+def test_release_wiki_skip_linkedin_double_slash_and_percent_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.ranker import normalize_canonical_url
+
+    assert is_wrapper_or_meta_url("https://www.linkedin.com/pulse/python-3147-released") is True
+    assert normalize_canonical_url("http://sqlite.org//oldnews.html#top") == "https://sqlite.org/oldnews.html"
+    assert asyncio.run(search_mod.search_wikipedia("Python newest stable release date", max_results=3)) == []
+    assert asyncio.run(search_mod.search_wikipedia("Ruby latest minor release", max_results=3)) == []
+
+    clear_all_caches()
+
+    async def fake_resolve(_host: str, _port: int | None) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(search_mod, "_default_resolve_host_ips", fake_resolve)
+    app.state.settings = _settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://en.wikipedia.org/wiki/Django_(web_framework)",
+                        "title": "Django (web framework) - Wikipedia",
+                        "content": "Django framework releases.",
+                        "score": 0.90,
+                    },
+                    {
+                        "url": "https://en.wikipedia.org/wiki/Django_%28web_framework%29",
+                        "title": "Django (web framework) - Wikipedia",
+                        "content": "Django framework releases.",
+                        "score": 0.88,
+                    },
+                    {
+                        "url": "https://en.wikipedia.org/wiki/1923",
+                        "title": "1923 - Wikipedia",
+                        "content": "Unrelated year mentioning Eiffel.",
+                        "score": 0.55,
+                    },
+                    {
+                        "url": "https://sqlite.org//oldnews.html",
+                        "title": "SQLite Older News",
+                        "content": "Older SQLite release archive.",
+                        "published_date": "2015-10-14",
+                        "score": 0.85,
+                    },
+                    {
+                        "url": "https://sqlite.org/chronology.html",
+                        "title": "History Of SQLite Releases",
+                        "content": "Recent SQLite releases.",
+                        "published_date": "2026-03-06",
+                        "score": 0.80,
+                    },
+                ]
+            },
+        )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            app.state.http_client = mock_client
+            with TestClient(app) as client:
+                r = client.post(
+                    "/find",
+                    json={"contract": "agent-search/1", "query": "SQLite newest release chronology"},
+                )
+                assert r.status_code == 200
+                urls = [it["url"] for it in r.json()["results"]]
+                assert sum("Django_" in u for u in urls) == 1
+                assert urls.index("https://sqlite.org/chronology.html") < urls.index("https://sqlite.org/oldnews.html")
+
+    asyncio.run(run())
+    app.state.http_client = None

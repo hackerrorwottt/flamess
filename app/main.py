@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -920,7 +920,7 @@ def _score_find_hit(
     query_terms = set(tokenize_for_bm25(f"{query} {role}"))
     raw_query_terms = set(tokenize_for_bm25(query))
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
-    title_url_terms = set(tokenize_for_bm25(f"{hit.title} {urlparse(hit.url).path}"))
+    title_url_terms = set(tokenize_for_bm25(f"{hit.title} {unquote(urlparse(hit.url).path)}"))
     hit_with_url_terms = hit_terms | title_url_terms
     overlap = sorted(query_terms & hit_terms)
     raw_overlap_count = len(raw_query_terms & hit_with_url_terms)
@@ -949,6 +949,8 @@ def _score_find_hit(
         w in query_lower for w in ("newest", "latest", "recent", "current", "lts", "today", "2025", "2026")
     )
     freshness_bonus = 0.0
+    if wants_fresh and any(seg in parsed_path for seg in ("/oldnews", "/archive/", "/archives/")):
+        freshness_bonus -= 0.35
     if wants_fresh and not is_replaced and date_value != "unknown":
         year_match = re.match(r"^((?:19|20)\d{2})", date_value)
         if year_match:
@@ -1048,6 +1050,12 @@ def _score_find_hit(
     proper_phrases = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", query)
     clean_title_lower = (hit.title or "").lower()
     phrase_bonus = 0.40 if any(p.lower() in clean_title_lower for p in proper_phrases) else 0.0
+    official_bonus = 0.0
+    if is_official_docs_url(hit.url):
+        if host.endswith("wikipedia.org") and title_url_overlap_count == 0:
+            official_bonus = 0.0
+        else:
+            official_bonus = 0.35
     sort_key = (
         role_weight
         + hit_weight
@@ -1060,7 +1068,7 @@ def _score_find_hit(
         + phrase_bonus
         + prerelease_penalty
         + reporter_bonus
-        + (0.35 if is_official_docs_url(hit.url) else 0.0)
+        + official_bonus
         + min(0.45, 0.07 * raw_overlap_count)
         + min(0.55, 0.11 * title_url_overlap_count)
         - (0.6 if is_replaced else 0.0)
@@ -1235,7 +1243,7 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
     seen_canon: set[str] = set()
     for hit in safe_hits:
         canon = normalize_canonical_url(hit.url)
-        key = canon.rstrip("/").lower()
+        key = unquote(canon).rstrip("/").lower()
         if key in seen_canon:
             continue
         seen_canon.add(key)

@@ -78,6 +78,7 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "encyclopedia.thefreedictionary.com",
     "sporcle.com",
     "facebook.com",
+    "linkedin.com",
     "instagram.com",
     "tiktok.com",
     "pinterest.com",
@@ -111,18 +112,18 @@ HTTPS_CANONICAL_HOSTS = frozenset({
 
 
 def normalize_canonical_url(url: str) -> str:
-    """Upgrade known HTTPS canonical hosts from http:// and strip noisy URL fragments."""
+    """Upgrade known HTTPS canonical hosts from http://, collapse double slashes, and strip fragments."""
     cleaned = (url or "").strip()
     if not cleaned:
         return cleaned
     parsed = urlparse(cleaned)
     host = (parsed.hostname or "").lower().rstrip(".")
     scheme = parsed.scheme.lower()
+    path = re.sub(r"/{2,}", "/", parsed.path) if parsed.path else parsed.path
     if scheme == "http" and host in HTTPS_CANONICAL_HOSTS:
         scheme = "https"
-    # Keep fragment only if needed? No — HTTP fetches ignore fragments, and fragments duplicate pages.
-    if scheme != parsed.scheme.lower() or parsed.fragment:
-        return parsed._replace(scheme=scheme, fragment="").geturl()
+    if scheme != parsed.scheme.lower() or path != parsed.path or parsed.fragment:
+        return parsed._replace(scheme=scheme, path=path, fragment="").geturl()
     return cleaned
 
 
