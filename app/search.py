@@ -439,10 +439,16 @@ async def search_tavily(
 
 WIKI_SEARCH_URL = "https://en.wikipedia.org/w/api.php"
 WIKI_STOPWORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "between", "both", "by", "did", "does",
-    "for", "from", "give", "has", "how", "in", "is", "it", "many", "not", "of", "on",
-    "or", "other", "than", "that", "the", "this", "to", "was", "were", "what", "when",
-    "where", "which", "who", "whom", "with", "year", "years",
+    "a", "an", "and", "are", "as", "at", "be", "before", "between", "birth", "born",
+    "both", "by", "calendar", "chief", "cite", "death", "dedication", "designer", "did",
+    "difference", "distinct", "does", "edition", "engineer", "entirely", "explorer",
+    "feature", "first", "for", "founding", "from", "front", "give", "has", "how", "in",
+    "initial", "is", "it", "launch", "located", "longest", "many", "matter", "minor",
+    "most", "named", "namesake", "newest", "not", "notes", "of", "official", "officially",
+    "on", "opened", "opening", "or", "original", "other", "over", "papers", "recent",
+    "release", "releases", "separate", "series", "stable", "than", "that", "the", "this",
+    "to", "took", "was", "were", "what", "when", "where", "which", "who", "whom", "with",
+    "within", "year", "years",
 }
 
 
@@ -455,7 +461,7 @@ async def search_wikipedia(
 ) -> list[SearchHit]:
     """Query Wikipedia's public search API cleanly as a fast non-blocking supplement."""
     words = [w for w in re.findall(r"[A-Za-z0-9'-]+", query) if w.lower() not in WIKI_STOPWORDS]
-    srsearch = " ".join(words[:7]) if len(words) > 7 else query.strip()
+    srsearch = " ".join(words[:7]) if words else query.strip()
     if not srsearch:
         return []
 

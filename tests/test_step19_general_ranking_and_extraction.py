@@ -162,7 +162,7 @@ def test_find_prefers_matching_year_prod_docs_over_wrong_year_drafts_and_github_
         "/find",
         json={"contract": "agent-search/1", "query": "SQLite 3.x chronology releases", "role": None, "freshness": None},
     ).json()["results"]
-    assert sqlite_res[0]["url"] == "http://www.sqlite.org/chronology.html"
+    assert sqlite_res[0]["url"] == "https://www.sqlite.org/chronology.html"
     assert sqlite_res[-1]["url"] == "https://github.com/sqlite/sqlite/issues/123"
 
 

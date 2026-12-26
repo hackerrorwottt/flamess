@@ -70,6 +70,12 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "encyclopedia.thefreedictionary.com",
     "sporcle.com",
     "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "pinterest.com",
+    "slideshare.net",
+    "x.com",
+    "twitter.com",
     "youtube.com",
     "numerade.com",
     "medium.com",
@@ -78,7 +84,43 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "olympic.org",
     "en-academic.com",
     "alamy.com",
+    "gofaq.org",
 )
+PRERELEASE_RE = re.compile(
+    r"(?:[-_/](?:preview|alpha|beta|rc)\d*\b|\b(?:prerelease|pre-release|release\s+candidate|preview\s+\d+|beta\s+\d+|alpha\s+\d+)\b)",
+    re.IGNORECASE,
+)
+HTTPS_CANONICAL_HOSTS = frozenset({
+    "en.wikipedia.org",
+    "www.law.cornell.edu",
+    "www.ruby-lang.org",
+    "www.sqlite.org",
+    "sqlite.org",
+    "go.dev",
+    "www.djangoproject.com",
+    "docs.djangoproject.com",
+})
+
+
+def normalize_canonical_url(url: str) -> str:
+    """Upgrade known HTTPS canonical hosts from http:// and strip noisy URL fragments."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    scheme = parsed.scheme.lower()
+    if scheme == "http" and host in HTTPS_CANONICAL_HOSTS:
+        scheme = "https"
+    # Keep fragment only if needed? No — HTTP fetches ignore fragments, and fragments duplicate pages.
+    if scheme != parsed.scheme.lower() or parsed.fragment:
+        return parsed._replace(scheme=scheme, fragment="").geturl()
+    return cleaned
+
+
+def is_prerelease_url_or_title(url: str, title: str = "") -> bool:
+    """Detect preview/beta/alpha/rc prerelease announcements."""
+    return bool(PRERELEASE_RE.search(url or "") or PRERELEASE_RE.search(title or ""))
 NON_ENGLISH_PATH_RE = re.compile(
     r"^/(?:ja|zh|zh-cn|zh-tw|zh-hans|zh-hant|zh_cn|zh_tw|id|ko|de|fr|es|ru|pt|pt-br|it|nl|pl|vi|ar|uk)(?:/|$)",
     re.IGNORECASE,
@@ -120,10 +162,11 @@ def is_official_docs_url(url: str) -> bool:
     """Heuristic check for official documentation, government filings, standards, and primary sources."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower().rstrip(".")
+    bare_host = host[4:] if host.startswith("www.") else host
     path = (parsed.path or "").lower()
     if not host:
         return False
-    if host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path:
+    if bare_host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path:
         return False
     if host.endswith("wikipedia.org") and any(
         meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
@@ -134,6 +177,10 @@ def is_official_docs_url(url: str) -> bool:
     if host.startswith("ml.") or "/archives/list/" in path:
         return False
     if parsed.path.lower() == "/ix" and "doc=" in (parsed.query or "").lower():
+        return False
+    if "/.github/" in path or "/api/rest_v1/" in path or "/app/details/" in path or "/wex/" in path:
+        return False
+    if path.endswith("_zs.html"):
         return False
     if host.startswith(OFFICIAL_HOST_PREFIXES) or host.endswith(OFFICIAL_TLDS) or ".gov." in host or host.endswith(".gc.ca"):
         return True
@@ -146,12 +193,17 @@ def is_wrapper_or_meta_url(url: str) -> bool:
     """Detect third-party summary/QA/mirror/eval-dump wrappers or meta/search URLs."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower().rstrip(".")
+    bare_host = host[4:] if host.startswith("www.") else host
     path = (parsed.path or "").lower()
-    if host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path or "financebench" in path:
+    if bare_host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path or "financebench" in path:
         return True
     if host.startswith("ml.") or "/archives/list/" in path:
         return True
     if path == "/ix" and "doc=" in (parsed.query or "").lower():
+        return True
+    if "/.github/" in path or "/api/rest_v1/" in path or "/app/details/" in path or "/wex/" in path:
+        return True
+    if path.endswith("_zs.html"):
         return True
     if host == "github.com" and any(seg in path for seg in ("/issues/", "/pull/", "/discussions/")):
         return True

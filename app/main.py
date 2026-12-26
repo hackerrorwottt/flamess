@@ -35,7 +35,9 @@ from app.ranker import (
     estimate_tokens,
     is_non_english_localized_url,
     is_official_docs_url,
+    is_prerelease_url_or_title,
     is_wrapper_or_meta_url,
+    normalize_canonical_url,
     rank_chunks,
     score_chunks,
     tokenize_for_bm25,
@@ -60,7 +62,7 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 35
+AGENT_INSPECT_MAX_SLICES = 20
 
 app = FastAPI(
     title="Evidence Search",
@@ -692,10 +694,44 @@ def _raise_agent_fetch_error(exc: HTTPException) -> None:
     raise AgentSearchError("internal", detail, status_code=502) from exc
 
 
-def _derive_slice_title(chunk: TextChunk, doc_title: str, *, force_preview: bool = False, max_len: int = 200) -> str:
-    """Derive a descriptive outline title when semantic headings are generic, missing, or repeated."""
+def _looks_like_balance_sheet_table(text: str) -> bool:
+    """Detect financial balance sheet tables even when preceded by an unrelated heading."""
+    low = text.lower()
+    if "|" not in text:
+        return False
+    asset_signals = sum(
+        1
+        for marker in (
+            "current assets",
+            "total assets",
+            "total current assets",
+            "cash and cash equivalents",
+            "deferred taxes",
+            "goodwill",
+            "inventories",
+            "property, plant",
+            "total liabilities",
+        )
+        if marker in low
+    )
+    return asset_signals >= 3
+
+
+def _derive_slice_title(
+    chunk: TextChunk,
+    doc_title: str,
+    *,
+    force_preview: bool = False,
+    max_len: int = 200,
+    kind: str = "section",
+) -> str:
+    """Derive a descriptive outline title when semantic headings are generic, missing, or misleading."""
     raw = chunk.heading.lstrip("# ").strip()
     doc_clean = doc_title.strip().lower()
+    is_balance_sheet = kind == "table" and _looks_like_balance_sheet_table(chunk.text)
+    if is_balance_sheet and "balance sheet" not in raw.lower() and "financial position" not in raw.lower():
+        raw = "Balance Sheet"
+        force_preview = True
     is_generic = (
         not raw
         or raw.lower() in {"(intro)", "document", "10-k", "10-q", "table of contents", doc_clean}
@@ -705,6 +741,7 @@ def _derive_slice_title(chunk: TextChunk, doc_title: str, *, force_preview: bool
         return raw[:max_len]
 
     body_lines: list[str] = []
+    table_lines: list[str] = []
     raw_lower = raw.lower()
     for line in chunk.text.splitlines():
         stripped = line.lstrip("# ").strip()
@@ -713,17 +750,50 @@ def _derive_slice_title(chunk: TextChunk, doc_title: str, *, force_preview: bool
         if stripped.startswith("|"):
             cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip() and not set(c.strip()) <= {"-"}]
             if cells:
-                body_lines.append(" | ".join(cells[:4]))
+                table_lines.append(" | ".join(cells[:4]))
         else:
             body_lines.append(stripped)
-        if len(" — ".join(body_lines)) >= 80 or len(body_lines) >= 2:
+        if len(table_lines) >= 2 and kind == "table":
             break
+        if len(" — ".join(body_lines)) >= 80 or len(body_lines) >= 2:
+            if kind != "table":
+                break
 
-    preview = " — ".join(body_lines).strip()
+    chosen_lines = table_lines[:2] if (kind == "table" and table_lines) else (body_lines or table_lines)[:2]
+    preview = " — ".join(chosen_lines).strip()
     if raw and (force_preview or re.fullmatch(r"page\s+\d+", raw, re.IGNORECASE)) and preview:
         prefix = raw if len(raw) <= 32 else raw[:29] + "..."
         return f"{prefix}: {preview}"[:max_len]
     return (preview or raw or "(intro)")[:max_len]
+
+
+def _diversify_find_items(
+    scored_items: list[tuple[float, FindResultItem]],
+    *,
+    max_per_host: int = 2,
+    max_per_dir: int = 2,
+) -> list[FindResultItem]:
+    """Promote source diversity by capping repeated hosts and dense archive directories."""
+    primary: list[FindResultItem] = []
+    deferred: list[FindResultItem] = []
+    host_counts: dict[str, int] = {}
+    dir_counts: dict[str, int] = {}
+
+    for _, item in scored_items:
+        parsed = urlparse(item.url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        bare_host = host[4:] if host.startswith("www.") else host
+        path_parts = [p for p in (parsed.path or "").split("/") if p]
+        dir_key = f"{bare_host}/{path_parts[0].lower()}" if path_parts else bare_host
+        h_count = host_counts.get(bare_host, 0)
+        d_count = dir_counts.get(dir_key, 0)
+        if h_count < max_per_host and d_count < max_per_dir:
+            primary.append(item)
+            host_counts[bare_host] = h_count + 1
+            dir_counts[dir_key] = d_count + 1
+        else:
+            deferred.append(item)
+    return primary + deferred
 
 
 def _serialized_byte_len(payload: dict[str, Any]) -> int:
@@ -906,6 +976,21 @@ def _score_find_hit(
     front_matter_bonus = 0.0
     if ("front matter" in query_lower or "proceedings" in query_lower) and ("aclanthology.org" in host or parsed_path.endswith(".0.pdf")):
         front_matter_bonus = 0.45
+    wants_prerelease = any(
+        tok in query_lower for tok in ("preview", "alpha", "beta", "prerelease", "pre-release", "release candidate")
+    )
+    prerelease_penalty = -0.55 if (not wants_prerelease and is_prerelease_url_or_title(hit.url, hit.title)) else 0.0
+
+    # Boost primary opinions when query cites a U.S. reporter (e.g. "384 U.S. 436").
+    reporter_bonus = 0.0
+    cite_match = re.search(r"\b(\d{1,4})\s+U\.?S\.?\s+(\d{1,4})\b", query, re.IGNORECASE)
+    if cite_match:
+        vol, page_num = cite_match.group(1), cite_match.group(2)
+        if f"/{vol}/{page_num}" in parsed_path or f"{vol.zfill(4)}_{page_num.zfill(4)}" in parsed_path:
+            reporter_bonus += 0.50
+        if parsed_path.endswith("_zo.html"):
+            reporter_bonus += 0.25
+
     proper_phrases = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", query)
     clean_title_lower = (hit.title or "").lower()
     phrase_bonus = 0.40 if any(p.lower() in clean_title_lower for p in proper_phrases) else 0.0
@@ -919,6 +1004,8 @@ def _score_find_hit(
         + quality_bonus
         + front_matter_bonus
         + phrase_bonus
+        + prerelease_penalty
+        + reporter_bonus
         + (0.35 if is_official_docs_url(hit.url) else 0.0)
         + min(0.45, 0.07 * raw_overlap_count)
         + min(0.55, 0.11 * title_url_overlap_count)
@@ -1083,6 +1170,26 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
     safe_hits, skipped = await filter_safe_hits(hits, settings=cfg)
     warnings = [f"Skipped {item.url}: {item.reason}" for item in skipped]
 
+    # Canonicalize URLs (https upgrades, strip fragments) and deduplicate before scoring.
+    deduped_hits: list[SearchHit] = []
+    seen_canon: set[str] = set()
+    for hit in safe_hits:
+        canon = normalize_canonical_url(hit.url)
+        key = canon.rstrip("/").lower()
+        if key in seen_canon:
+            continue
+        seen_canon.add(key)
+        if canon != hit.url:
+            hit = SearchHit(
+                url=canon,
+                title=hit.title,
+                snippet=hit.snippet,
+                published_date=hit.published_date,
+                score=hit.score,
+            )
+        deduped_hits.append(hit)
+    safe_hits = deduped_hits
+
     sibling_snippets = [hit.snippet for hit in safe_hits]
     scored_items: list[tuple[float, FindResultItem]] = []
     today = date.today()
@@ -1099,17 +1206,17 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
         scored_items.append((sort_key, item))
 
     scored_items.sort(key=lambda pair: pair[0], reverse=True)
-    final_items = [item for _, item in scored_items]
+    final_items = _diversify_find_items(scored_items) if is_agent and not source_search_url else [item for _, item in scored_items]
 
     if is_agent:
         limit = 3 if role_str else AGENT_FIND_MAX_RESULTS
         agent_results = [
             {
                 "url": item.url,
-                "title": item.title[:160],
+                "title": item.title[:96],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:120],
+                "why": item.why_it_fits[:72],
             }
             for item in final_items[:limit]
         ]
@@ -1198,21 +1305,31 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             if h_key:
                 heading_counts[h_key] = heading_counts.get(h_key, 0) + 1
 
-        agent_outline = [
-            {
-                "slice_id": chunk.slice_id[:200],
-                "kind": _chunk_kind(chunk.text),
-                "title": _derive_slice_title(
-                    chunk,
-                    doc.title,
-                    force_preview=heading_counts.get(chunk.heading.lstrip("# ").strip().lower(), 0) >= 5,
-                    max_len=90,
-                ),
-                "tokens": max(0, estimate_tokens(chunk.text)),
-            }
-            for chunk in top_chunks
-            if chunk.slice_id
-        ]
+        query_tok_set = set(tokenize_for_bm25(payload.query))
+        agent_outline = []
+        for chunk in top_chunks:
+            if not chunk.slice_id:
+                continue
+            c_kind = _chunk_kind(chunk.text)
+            h_low = chunk.heading.lstrip("# ").strip().lower()
+            heading_matches_query = bool(query_tok_set and (query_tok_set & set(tokenize_for_bm25(h_low))))
+            agent_outline.append(
+                {
+                    "slice_id": chunk.slice_id[:200],
+                    "kind": c_kind,
+                    "title": _derive_slice_title(
+                        chunk,
+                        doc.title,
+                        force_preview=(
+                            heading_counts.get(h_low, 0) >= 5
+                            or (c_kind == "table" and not heading_matches_query)
+                        ),
+                        max_len=76,
+                        kind=c_kind,
+                    ),
+                    "tokens": max(0, estimate_tokens(chunk.text)),
+                }
+            )
         agent_warnings = _map_agent_warnings(
             doc.warnings,
             is_locked=doc.is_locked,

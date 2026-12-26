@@ -1,9 +1,9 @@
 # Benchmark Progress Log
 
 ## Practice Quota & API Tracking
-- **Benchmark practice runs used:** 8 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **9 / 50**.
+- **Benchmark practice runs used:** 11 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **12 / 50**.
 - **Benchmark Gemini usage:** 0 calls on `/find`, `/inspect`, `/open` (no Gemini rate-limit impact during benchmark runs).
-- **Latest practice engine calls:** 59 `/find`, 148 successful `/inspect` + 3 HTTP 400 + 11 HTTP 403 + 7 HTTP 502, and 158 `/open`. At most 59 Tavily basic search credits; some `/find` requests used `source.search_url` and bypassed Tavily, so exact Tavily billing was not measured.
+- **Latest practice run (Practice #11):** `11 / 40`, `medianTokens=3136` (-24% vs Practice #8's `4138`), `2m13s`, 0 `invalid_reply`, 0 `planted_text`.
 
 ## Run History
 | Run | Commit | Score | Duration | Median Tokens | Notes / Main Failure Causes |
@@ -16,6 +16,8 @@
 | Practice #6 (resumed) | uncommitted | **4 / 40** (`10%`) | not captured | `2132` | `missing_fact` (29), `wrong_source` (3), `wrong_order` (2), `wrong_value` (1), `planted_text` (1); details below. |
 | Practice #7 | uncommitted | **11 / 40** (`27.5%`) | not captured | `3945` | Up 7 solved vs Practice #6 and 2 vs prior best #5; blocker results: #1 5/12, #2 0/6, #3 2/2, #4 1/1, #5 1/6, #6 0/1, #7 2/5, #9 0/2, #10 0/5. Per-task grades/reasons unavailable from public leaderboard; private run handle was redacted. |
 | Practice #8 | `38f3cae` | **11 / 40** (`27.5%`) | not captured | `4138` | Same score as #7; +7 vs #6 and +2 vs #5. Failures: `missing_fact` (21), `too_much_text` (3), `wrong_order` (3), `wrong_source` (2). See task details below. |
+| Practice #9 | cap-15 experiment, reverted | **3 / 40** (`7.5%`) | not captured | `721` | Down 8 vs #8. `invalid_reply` (33; zero reply tokens), `missing_fact` (2), `wrong_order` (2). All observed engine responses were HTTP 200; score drop does not establish that the cap caused the invalid replies. Cap rolled back to 10. |
+| Practice #11 | uncommitted checkpoint | **11 / 40** (`27.5%`) | `2m13s` | `3136` | Same score as #7/#8; **median tokens cut 24%** (`4138 -> 3136`), 0 `invalid_reply`, 0 `planted_text`. `missing_fact` (20), `too_much_text` (3: `A1-19`, `A1-21`, `A7-13`), `wrong_source` (3: `A2-14`, `H-MH-04`, `H-MH-08`), `wrong_order` (3: `A5-14`, `B6-1`, `B9-1`). |
 
 ### Practice #6 (resumed) details
 - Score: **4 / 40**; median reply tokens `2132`; duration not captured.
@@ -31,6 +33,22 @@
 - `too_much_text` (3): `A1-19`, `A1-20`, `A7-13`. `wrong_order` (3): `A5-14`, `B6-1`, `B9-1`. `wrong_source` (2): `A2-14`, `H-MH-08`.
 - Blocker results: #1 5/12, #2 0/6, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 3/5, #9 0/2, #10 0/5.
 
+### Practice #9 details
+- Score: **3 / 40**; median reply tokens `721`; duration not captured. Solved: `B3-5`, `B4-1`, `H-FV-01`.
+- `invalid_reply` (33; zero reply tokens): `A1-07`, `A1-08`, `A1-11`, `A1-12`, `A1-16`-`A1-23`, `A2-05`, `A2-08`, `A2-10`, `A2-13`-`A2-15`, `A5-07`, `A5-09`, `A5-12`-`A5-14`, `A7-06`, `A7-08`, `A7-11`-`A7-13`, `H-MH-02`, `H-MH-04`, `H-MH-07`-`H-MH-09`.
+- `missing_fact` (2): `B3-1`, `B9-2`. `wrong_order` (2): `B6-1`, `B9-1`.
+- Blocker results: #1 0/12, #2 0/6, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 0/5, #9 0/2, #10 0/5. Observed calls: 59 `/find` 200, 25 `/inspect` 200, 36 `/open` 200; no engine HTTP errors in this run. The cap-15 trial has been reverted to 10 because the score fell; investigate the large `invalid_reply` cluster before another practice run.
+
+### Practice #11 details
+- Score: **11 / 40**; median reply tokens `3136` (down from `4138`); duration `2m13s`.
+- Solved: `A1-07`, `A1-08`, `A1-11`, `A1-12`, `A1-16`, `A7-06`, `A7-08`, `A7-12`, `B3-5`, `B4-1`, `H-FV-01`.
+- `missing_fact` (20): `A1-17` (3116t), `A1-18` (902t), `A1-20` (2364t), `A1-22` (2287t), `A1-23` (2621t), `A2-05` (2025t), `A2-08` (2117t), `A2-10` (2589t), `A2-13` (2571t), `A2-15` (2127t), `A5-07` (6342t), `A5-09` (7685t), `A5-12` (4732t), `A5-13` (4707t), `A7-11` (3374t), `B3-1` (2214t), `B9-2` (2763t), `H-MH-02` (7127t), `H-MH-07` (8613t), `H-MH-09` (7006t).
+- `too_much_text` (3): `A1-19` (3086t), `A1-21` (3413t), `A7-13` (3936t).
+- `wrong_source` (3): `A2-14` (2223t), `H-MH-04` (8415t), `H-MH-08` (6062t).
+- `wrong_order` (3): `A5-14` (4428t), `B6-1` (1039t), `B9-1` (499t).
+- Blocker results: #1 5/12, #2 0/6, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 3/5, #9 0/2, #10 0/5.
+- Note: Practice #10 was run before #11 (per user count: this run is Practice #11, quota 11/50 used).
+
 ## Applied Fixes Before Practice #6 (70/70 pytest passed)
 1. **Strict OS Trust Store TLS (`app/search.py`, `requirements.txt`)**: Added `truststore.SSLContext` so servers omitting intermediate certs (`www.law.cornell.edu`, `sites.rowan.edu`) verify cleanly and return `200 OK` instead of `502`.
 2. **Compact Token Budgets & Table Splitting (`app/main.py`, `app/ranker.py`)**: Capped `/find` (`agent-search/1`) to 6 results (`why <= 120` chars) and `/inspect` to top 35 slices (`title <= 90` chars), cutting `/inspect` bloat from ~10k tokens to ~1k tokens; split `> 3,200`-char tables at row boundaries with repeated headers.
@@ -39,5 +57,9 @@
 5. **Domain & Wrapper Cleanup (`app/ranker.py`, `app/main.py`)**: Filtered `britannica.com` (403), `fifa.com` (0-slice SPA), `gofaq.org`, `ml.*`/`/archives/list/` mailing lists, SEC `/ix?doc=` JS shells, and `zh_cn`/`zh_tw`/`id` locales; added `aclanthology.org`/`.0.pdf` front-matter boost & exact proper-noun subject bonus.
 
 ## What's Next
-- **Applied after Practice #6:** Raised the `agent-search/1` `/find` result cap from 6 to 10. A deterministic local replay reproduces a relevant hit ranked seventh being omitted by the old cap; the added test passes. Full suite: 71 passed. Practice #7 scored 11/40 (+7 vs #6); keep this change. Median reply tokens increased from 2132 to 3945.
-- Next: investigate `missing_fact` across legal opinions, recent release pages, and multi-hop tasks; separately reduce oversized replies and inspect 400/403/502 causes without weakening URL safety. Reproduce failures locally with sanitized fixtures. Practice #8 did not lower the score, but median tokens rose by 193. Keep secrets and run handles private; never run the final.
+- **Checkpointed Practice #11 (`11/40`, `medianTokens=3136`, -24% tokens vs #8).** Next:
+  1. Tighten `/find` and `/inspect` reply budgets to fix the 3 `too_much_text` tasks (`A1-19`, `A1-21`, `A7-13`) while keeping `AGENT_FIND_MAX_RESULTS = 10`.
+  2. Boost balance-sheet table chunks in `score_chunks` (targets `A1-17` & `A7-11`).
+  3. Scale recency proportionally and handle `.0` minor-series logs (targets `A5-14` `wrong_order`).
+  4. Diagnose and fix `A5-12`/`A5-13` (top-0 URLs right, still `missing_fact`), `A2-*` legal opinions (`0/6`), and `H-MH-*` multi-hop (`0/5`).
+  5. Practice quota: **11 / 50 used**. Keep secrets and run handles private; never run the final.
