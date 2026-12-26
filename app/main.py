@@ -52,6 +52,7 @@ from app.search import (
     filter_safe_hits,
     resolve_account_cookie,
     search_and_fetch,
+    search_primary_legal,
     search_source_url,
     search_tavily,
     search_wikipedia,
@@ -971,6 +972,16 @@ def _score_find_hit(
     if target_years:
         # Exclude recent blog post dates when checking filing/historical mismatch on SEC/docs.
         doc_text_years = set(re.findall(r"\b((?:19|20)\d{2})\b", f"{hit.title} {parsed.path}"))
+        # Also parse SEC EDGAR accession number filing year (digits 11-12 of 18-digit accession folder).
+        if "sec.gov" in host:
+            fn_match = re.search(r"[-_/]((?:19|20)\d{2})(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])", parsed.path)
+            if fn_match:
+                doc_text_years.add(fn_match.group(1))
+            else:
+                acc_match = re.search(r"/Archives/edgar/data/\d+/\d{10}(\d{2})\d{6}/", parsed.path)
+                if acc_match:
+                    acc_yy = int(acc_match.group(1))
+                    doc_text_years.add(str(2000 + acc_yy if acc_yy <= 35 else 1900 + acc_yy))
         if doc_text_years:
             if doc_text_years & target_years:
                 year_adjustment += 0.28
@@ -1007,15 +1018,32 @@ def _score_find_hit(
     )
     prerelease_penalty = -0.55 if (not wants_prerelease and is_prerelease_url_or_title(hit.url, hit.title)) else 0.0
 
-    # Boost primary opinions when query cites a U.S. reporter (e.g. "384 U.S. 436").
+    # Boost primary opinions matching the queried "<PartyA> v. <PartyB>" and demote different cases citing it.
     reporter_bonus = 0.0
     cite_match = re.search(r"\b(\d{1,4})\s+U\.?S\.?\s+(\d{1,4})\b", query, re.IGNORECASE)
     if cite_match:
         vol, page_num = cite_match.group(1), cite_match.group(2)
         if f"/{vol}/{page_num}" in parsed_path or f"{vol.zfill(4)}_{page_num.zfill(4)}" in parsed_path:
-            reporter_bonus += 0.50
+            reporter_bonus += 0.60
         if parsed_path.endswith("_zo.html"):
             reporter_bonus += 0.25
+    case_q_match = re.search(
+        r"\b([A-Z][a-zA-Z0-9'-]+)\s+v\.\s+([A-Z][a-zA-Z0-9'-]+)",
+        query,
+    )
+    if case_q_match:
+        party_a = case_q_match.group(1).lower()
+        party_b = case_q_match.group(2).lower()
+        title_url_low = f"{hit.title or ''} {parsed_path}".lower()
+        if party_a in title_url_low and party_b in title_url_low:
+            reporter_bonus += 0.65
+        elif re.search(r"\bv\.\s+", hit.title or "", re.IGNORECASE) and (
+            party_a not in title_url_low or party_b not in title_url_low
+        ):
+            # Different case title (often a later ruling merely citing the queried landmark case).
+            reporter_bonus -= 0.85
+        elif ("uscourts.gov" in host or "supremecourt.gov" in host) and not cite_match and party_a not in title_url_low:
+            reporter_bonus -= 0.55
 
     proper_phrases = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b", query)
     clean_title_lower = (hit.title or "").lower()
@@ -1165,13 +1193,19 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
                     settings=cfg,
                     client=None,
                 )
-                hits, wiki_hits = await asyncio.gather(tavily_task, wiki_task)
+                legal_task = search_primary_legal(
+                    payload.query,
+                    max_results=3,
+                    settings=cfg,
+                    client=None,
+                )
+                hits, wiki_hits, legal_hits = await asyncio.gather(tavily_task, wiki_task, legal_task)
                 seen_base = {h.url.split("#", 1)[0].rstrip("/").lower() for h in hits}
-                for wh in wiki_hits:
-                    base = wh.url.split("#", 1)[0].rstrip("/").lower()
+                for extra_hit in (*legal_hits, *wiki_hits):
+                    base = extra_hit.url.split("#", 1)[0].rstrip("/").lower()
                     if base not in seen_base:
                         seen_base.add(base)
-                        hits.append(wh)
+                        hits.append(extra_hit)
             else:
                 hits = await search_tavily(
                     search_query,

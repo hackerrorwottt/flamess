@@ -438,18 +438,155 @@ async def search_tavily(
 
 
 WIKI_SEARCH_URL = "https://en.wikipedia.org/w/api.php"
+WIKISOURCE_SEARCH_URL = "https://en.wikisource.org/w/api.php"
+US_REPORTER_CITE_RE = re.compile(r"\b(\d{1,4})\s+U\.?S\.?\s+(\d{1,4})\b", re.IGNORECASE)
+LEGAL_CASE_QUERY_RE = re.compile(r"\bv\.\s+[A-Z]", re.UNICODE)
 WIKI_STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "before", "between", "birth", "born",
-    "both", "by", "calendar", "chief", "cite", "death", "dedication", "designer", "did",
-    "difference", "distinct", "does", "edition", "engineer", "entirely", "explorer",
-    "feature", "first", "for", "founding", "from", "front", "give", "has", "how", "in",
-    "initial", "is", "it", "launch", "located", "longest", "many", "matter", "minor",
-    "most", "named", "namesake", "newest", "not", "notes", "of", "official", "officially",
-    "on", "opened", "opening", "or", "original", "other", "over", "papers", "recent",
-    "release", "releases", "separate", "series", "stable", "than", "that", "the", "this",
-    "to", "took", "was", "were", "what", "when", "where", "which", "who", "whom", "with",
-    "within", "year", "years",
+    "both", "by", "calendar", "chart", "chief", "cite", "death", "dedication", "designer",
+    "did", "difference", "distinct", "does", "edition", "engineer", "entirely", "exact",
+    "explorer", "feature", "final", "first", "for", "founding", "from", "front", "give",
+    "has", "holding", "how", "in", "initial", "is", "it", "launch", "located", "longest",
+    "many", "matter", "minor", "most", "named", "namesake", "newest", "not", "notes", "of",
+    "official", "officially", "on", "opened", "opening", "or", "original", "other", "over",
+    "overview", "papers", "quote", "ranking", "rankings", "recent", "release", "releases",
+    "sentence", "separate", "series", "stable", "standings", "summary", "than", "that",
+    "the", "this", "to", "took", "total", "totals", "verdict", "was", "were", "what",
+    "when", "where", "which", "who", "whom", "with", "within", "year", "years",
 }
+
+
+async def search_primary_legal(
+    query: str,
+    *,
+    max_results: int = 3,
+    settings: Settings | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[SearchHit]:
+    """Resolve primary U.S. reporter opinions (Cornell LII) and Wikisource full texts cleanly."""
+    q = (query or "").strip()
+    cite_match = US_REPORTER_CITE_RE.search(q)
+    is_case = bool(cite_match or LEGAL_CASE_QUERY_RE.search(q))
+    if not is_case:
+        return []
+
+    wants_separate = any(w in q.lower() for w in ("dissent", "dissenting", "concur", "concurring"))
+
+    async def _run(active_client: httpx.AsyncClient) -> list[SearchHit]:
+        hits: list[SearchHit] = []
+        if cite_match:
+            vol, page_num = cite_match.group(1), cite_match.group(2)
+            cornell_url = f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page_num}"
+            try:
+                r = await active_client.get(
+                    cornell_url,
+                    follow_redirects=True,
+                    headers={"User-Agent": USER_AGENT, "Accept": "text/html"},
+                )
+                if r.status_code == 200:
+                    html = r.text or ""
+                    # Consolidated SCOTUS cases return a small "Cases for ..." stub linking to USSC_PRO_... opinions.
+                    if "cases for " in html.lower() and len(html) < 40_000:
+                        sub_links = list(
+                            dict.fromkeys(
+                                re.findall(
+                                    rf'href=["\'](/supremecourt/text/{re.escape(vol)}/{re.escape(page_num)}/USSC_PRO_[^"\']+)["\']',
+                                    html,
+                                )
+                            )
+                        )
+                        if sub_links:
+                            for idx, sub_path in enumerate(sub_links[:2]):
+                                hits.append(
+                                    SearchHit(
+                                        url=f"https://www.law.cornell.edu{sub_path}",
+                                        title=f"{vol} U.S. {page_num} - Cornell LII Opinion {idx + 1}",
+                                        snippet=f"Full U.S. Supreme Court opinion text for {vol} U.S. {page_num}.",
+                                        published_date=None,
+                                        score=0.95 - idx * 0.03,
+                                    )
+                                )
+                        else:
+                            hits.append(
+                                SearchHit(
+                                    url=str(r.url),
+                                    title=f"{vol} U.S. {page_num} - Cornell LII",
+                                    snippet=f"Full U.S. Supreme Court opinion text for {vol} U.S. {page_num}.",
+                                    published_date=None,
+                                    score=0.95,
+                                )
+                            )
+                    else:
+                        hits.append(
+                            SearchHit(
+                                url=str(r.url),
+                                title=f"{vol} U.S. {page_num} - Cornell LII",
+                                snippet=f"Full U.S. Supreme Court opinion text for {vol} U.S. {page_num}.",
+                                published_date=None,
+                                score=0.95,
+                            )
+                        )
+            except Exception:
+                pass
+
+        # Extract concise case-name query for Wikisource full-text opinion lookup.
+        case_match = re.search(
+            r"([A-Z][A-Za-z0-9'.,-]+(?:\s+[A-Za-z0-9'.,-]+){0,4}\s+v\.\s+[A-Z][A-Za-z0-9'.,-]+(?:\s+[A-Za-z0-9'.,-]+){0,4})",
+            q,
+        )
+        ws_query = case_match.group(1) if case_match else q[:80]
+        try:
+            ws_resp = await active_client.get(
+                WIKISOURCE_SEARCH_URL,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": ws_query,
+                    "srlimit": str(max(1, min(6, max_results + 2))),
+                    "format": "json",
+                },
+                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            )
+            ws_resp.raise_for_status()
+            ws_items = ws_resp.json().get("query", {}).get("search", [])
+            added = 0
+            for idx, item in enumerate(ws_items):
+                title = str(item.get("title") or "").strip()
+                if not title:
+                    continue
+                low_title = title.lower()
+                if not wants_separate and ("/concurrence" in low_title or "/dissent" in low_title):
+                    continue
+                slug = quote_plus(title.replace(" ", "_")).replace("%2F", "/")
+                url = f"https://en.wikisource.org/wiki/{slug}"
+                raw_snip = re.sub(r"<[^>]+>", "", str(item.get("snippet") or ""))
+                clean_snip = " ".join(raw_snip.split())
+                if "may refer to:" in clean_snip.lower():
+                    continue
+                hits.append(
+                    SearchHit(
+                        url=url,
+                        title=f"{title} - Wikisource",
+                        snippet=clean_snip,
+                        published_date=None,
+                        score=max(0.55, 0.82 - idx * 0.06),
+                    )
+                )
+                added += 1
+                if added >= max_results:
+                    break
+        except Exception:
+            pass
+        return hits
+
+    try:
+        if client is not None:
+            return await _run(client)
+        timeout = httpx.Timeout(2.5, connect=2.0)
+        async with httpx.AsyncClient(timeout=timeout, verify=_build_ssl_context()) as owned_client:
+            return await _run(owned_client)
+    except Exception:
+        return []
 
 
 async def search_wikipedia(
@@ -489,7 +626,7 @@ async def search_wikipedia(
         hits: list[SearchHit] = []
         for idx, item in enumerate(data.get("query", {}).get("search", [])):
             title = str(item.get("title") or "").strip()
-            if not title or title.startswith(("Talk:", "User:", "Wikipedia:", "Category:")):
+            if not title or title.startswith(("Talk:", "User:", "Wikipedia:", "Category:", "Template:")):
                 continue
             slug = quote_plus(title.replace(" ", "_")).replace("%2F", "/")
             url = f"https://en.wikipedia.org/wiki/{slug}"

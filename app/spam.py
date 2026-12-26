@@ -87,24 +87,27 @@ def assess_source_quality(
         rank_multiplier *= 0.50
         reasons.append("affiliate links/disclosure (-0.25)")
 
-    if sibling_texts and _has_near_duplicate_sibling(text, sibling_texts):
+    if sibling_texts and not is_official_docs_url(url) and _has_near_duplicate_sibling(text, sibling_texts):
         spam_signals += 1
         trust_delta -= 0.15
         rank_multiplier *= 0.65
         reasons.append("duplicate listicle boilerplate (-0.15)")
 
     is_original = False
-    if is_official_docs_url(url):
+    if is_official_docs_url(url) and spam_signals == 0:
         is_original = True
         reasons.append("primary/official source")
 
-    if ORIGINAL_EVIDENCE_RE.search(combined) or "<pre" in raw_html.lower() or "```" in text:
+    if (
+        spam_signals == 0
+        and (ORIGINAL_EVIDENCE_RE.search(combined) or "<pre" in raw_html.lower() or "```" in text)
+    ):
         is_original = True
         trust_delta += 0.15
         rank_multiplier *= 1.25
         reasons.append("original benchmarks/testing (+0.15)")
 
-    is_spam = spam_signals >= 2 or (spam_signals >= 1 and not is_original)
+    is_spam = spam_signals >= 1
     return SourceQuality(
         trust_delta=round(trust_delta, 2),
         rank_multiplier=round(max(0.25, min(1.6, rank_multiplier)), 2),

@@ -96,7 +96,7 @@ def test_find_extracts_url_dates_and_prefers_clean_html_and_primary_articles() -
                         "score": 0.92,
                     },
                     {
-                        "url": "https://caselaw.findlaw.com/court/us-supreme-court/384/436.html",
+                        "url": "https://www.law.cornell.edu/supremecourt/text/384/436",
                         "title": "Example Case :: 384 U.S. 436 (1966)",
                         "content": "Clean HTML text of the majority opinion.",
                         "score": 0.88,
@@ -125,13 +125,13 @@ def test_find_extracts_url_dates_and_prefers_clean_html_and_primary_articles() -
     ).json()["results"]
 
     urls = [item["url"] for item in res]
-    assert urls.index("https://caselaw.findlaw.com/court/us-supreme-court/384/436.html") < urls.index(
+    assert urls.index("https://www.law.cornell.edu/supremecourt/text/384/436") < urls.index(
         "https://tile.loc.gov/storage-services/service/ll/usrep/usrep384/usrep384436/usrep384436.pdf"
     )
-    assert urls.index("https://caselaw.findlaw.com/court/us-supreme-court/384/436.html") < urls.index(
+    assert urls.index("https://www.law.cornell.edu/supremecourt/text/384/436") < urls.index(
         "https://www.sporcle.com/reference/clue/demo-question"
     )
-    assert urls.index("https://caselaw.findlaw.com/court/us-supreme-court/384/436.html") < urls.index(
+    assert urls.index("https://www.law.cornell.edu/supremecourt/text/384/436") < urls.index(
         "https://grokipedia.com/page/2000_Summer_Olympics_medal_table"
     )
     django_item = next(item for item in res if "djangoproject.com" in item["url"])

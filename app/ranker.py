@@ -30,9 +30,7 @@ OFFICIAL_DOMAINS = (
     "sqlite.org",
     "aclanthology.org",
     "law.cornell.edu",
-    "caselaw.findlaw.com",
     "en.wikisource.org",
-    "oyez.org",
     "mozilla.org",
     "w3.org",
     "rfc-editor.org",
@@ -59,6 +57,16 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "pressbooks.uiowa.edu",
     "app.midpage.ai",
     "case-law.vlex.com",
+    "caselaw.findlaw.com",
+    "openjurist.org",
+    "oyez.org",
+    "courtlistener.com",
+    "www12.statcan.gc.ca",
+    "supremecourtcasebriefs.com",
+    "legaldesire.com",
+    "oxbridgenotes.com",
+    "anylaw.com",
+    "scribd.com",
     "britannica.com",
     "fifa.com",
     "gofaq.org",
@@ -175,7 +183,7 @@ def is_official_docs_url(url: str) -> bool:
     if bare_host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path:
         return False
     if host.endswith("wikipedia.org") and any(
-        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
+        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:", "/wiki/template:")
     ):
         return False
     if host == "github.com" and any(seg in path for seg in ("/issues/", "/pull/", "/discussions/")):
@@ -218,7 +226,7 @@ def is_wrapper_or_meta_url(url: str) -> bool:
     if path.rstrip("/") == "/search" and ("q=" in (parsed.query or "").lower()):
         return True
     if host.endswith("wikipedia.org") and any(
-        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
+        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:", "/wiki/template:")
     ):
         return True
     return False

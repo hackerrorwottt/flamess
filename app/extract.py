@@ -386,8 +386,11 @@ def _render_cell_text(cell: Tag, base_url: str | None = None) -> str:
         if href and not href.startswith(("#", "javascript:", "mailto:")):
             low_href = href.lower()
             low_text = text.lower()
-            if low_text in {"more...", "more", "details", "release notes", "announcement", "here", "link", "notes"} or any(
-                k in low_href for k in ("/news/", "/releaselog/", "ex13", "release")
+            if (
+                low_text in {"more...", "more", "details", "release notes", "announcement", "here", "link", "notes"}
+                or "exhibit 13" in low_text
+                or "annual report" in low_text
+                or any(k in low_href for k in ("/news/", "/releaselog/", "ex13", "ex-13", "ex_13", "_d2.htm", "release"))
             ):
                 resolved = urljoin(base_url, href)
                 if resolved.startswith(("http://", "https://")) and resolved not in text:
@@ -415,7 +418,12 @@ def _render_table(table: Tag, base_url: str | None = None) -> str:
                 continue
             if cell.name == "th":
                 has_th = True
-            text = _render_cell_text(cell, base_url=base_url if (annotate_links or row_idx < 45) else None)
+            keep_cell_link = bool(base_url) and (
+                annotate_links
+                or row_idx < 45
+                or bool(re.search(r"exhibit\s*(?:13|99)|annual report|incorporated by reference|10-k", tr.get_text(" ", strip=True), re.I))
+            )
+            text = _render_cell_text(cell, base_url=base_url if keep_cell_link else None)
             try:
                 span = max(1, min(20, int(cell.get("colspan", 1))))
             except (TypeError, ValueError):
