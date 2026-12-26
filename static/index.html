@@ -390,6 +390,10 @@
           <div class="label">Latency</div>
           <div id="metric-latency" class="metric-val">0 ms</div>
         </div>
+        <div class="metric">
+          <div class="label">Source Date</div>
+          <div id="metric-date" class="metric-val">unknown</div>
+        </div>
       </div>
       <div class="savings-bar-track">
         <div id="savings-bar" class="savings-bar-fill"></div>
@@ -449,9 +453,10 @@
 
       const badge = document.getElementById("verdict-badge");
       const verdict = data.verdict || "unsupported";
-      badge.textContent = data.locked ? "locked (" + verdict + ")" : verdict;
+      const replacedTag = data.replaced ? " | REPLACED" : "";
+      badge.textContent = (data.locked ? "locked (" + verdict + ")" : verdict) + replacedTag;
       badge.className = "badge " + (
-        data.locked ? "unsupported" :
+        (data.locked || data.replaced) ? "unsupported" :
         verdict === "supported" ? "supported" :
         verdict === "partly supported" ? "partly" : "unsupported"
       );
@@ -485,6 +490,7 @@
       document.getElementById("metric-after").textContent = String(after);
       document.getElementById("metric-saved").textContent = savedPct.toFixed(1) + "%";
       document.getElementById("metric-latency").textContent = String(data.latency_ms || 0) + " ms";
+      document.getElementById("metric-date").textContent = data.source_date || "unknown";
       document.getElementById("savings-bar").style.width = Math.min(100, savedPct).toFixed(1) + "%";
 
       const listEl = document.getElementById("warnings-list");

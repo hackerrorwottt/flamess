@@ -50,6 +50,8 @@ class PageInput:
     url: str
     title: str
     clean_text: str
+    published_date: str = ""
+    is_replaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,8 @@ class TextChunk:
     text: str
     score: float = 0.0
     slice_id: str = ""
+    published_date: str = ""
+    is_replaced: bool = False
 
 
 def estimate_tokens(text: str) -> int:
@@ -141,6 +145,8 @@ def chunk_by_heading(page: PageInput, *, max_words_per_chunk: int = 180) -> list
                         heading=heading,
                         text=chunk_text,
                         slice_id=f"slice-{len(chunks) + 1}",
+                        published_date=page.published_date,
+                        is_replaced=page.is_replaced,
                     )
                 )
     return chunks
@@ -174,9 +180,28 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             text=chunk.text,
             score=score,
             slice_id=chunk.slice_id,
+            published_date=chunk.published_date,
+            is_replaced=chunk.is_replaced,
         )
         for chunk, score in zip(chunks, scores)
     ]
+
+
+def _freshness_multiplier(published_date: str, is_replaced: bool) -> float:
+    """Prefer newest valid sources and strongly downrank replaced/deprecated pages."""
+    if is_replaced:
+        return 0.45
+    year_match = re.match(r"^(20\d{2})", (published_date or "").strip())
+    if not year_match:
+        return 1.0
+    year = int(year_match.group(1))
+    if year >= 2026:
+        return 1.25
+    if year == 2025:
+        return 1.12
+    if year == 2024:
+        return 1.04
+    return 0.85
 
 
 def rank_chunks(
@@ -192,21 +217,27 @@ def rank_chunks(
         all_chunks.extend(chunk_by_heading(page))
 
     scored = score_chunks(query, all_chunks)
-    if prefer_official:
-        scored = [
+    adjusted: list[TextChunk] = []
+    for c in scored:
+        mult = 1.0
+        if c.score > 0:
+            if prefer_official and is_official_docs_url(c.url):
+                mult *= 1.35
+            mult *= _freshness_multiplier(c.published_date, c.is_replaced)
+        adjusted.append(
             TextChunk(
                 url=c.url,
                 title=c.title,
                 heading=c.heading,
                 text=c.text,
-                # Boost only chunks that already match the query so irrelevant docs never win.
-                score=c.score * 1.35 if (c.score > 0 and is_official_docs_url(c.url)) else c.score,
+                score=c.score * mult,
                 slice_id=c.slice_id,
+                published_date=c.published_date,
+                is_replaced=c.is_replaced,
             )
-            for c in scored
-        ]
-    scored.sort(key=lambda c: c.score, reverse=True)
-    return scored[:top_k]
+        )
+    adjusted.sort(key=lambda c: c.score, reverse=True)
+    return adjusted[:top_k]
 
 
 def sentence_exists_in_chunks(sentence: str, chunks: list[TextChunk]) -> str | None:

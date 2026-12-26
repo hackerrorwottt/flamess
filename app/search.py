@@ -49,6 +49,7 @@ class FetchedPage:
     html: str
     content_type: str = "text/html"
     content_bytes: bytes = b""
+    last_modified: str | None = None
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,7 @@ async def fetch_page(
             html="" if is_pdf else response.text,
             content_type=mime,
             content_bytes=response.content if is_pdf else b"",
+            last_modified=response.headers.get("last-modified"),
         )
 
     raise httpx.TooManyRedirects(f"Exceeded {MAX_REDIRECTS} redirects")

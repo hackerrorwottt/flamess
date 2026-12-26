@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import time
 from typing import Literal
 from urllib.parse import urlparse
@@ -13,7 +14,13 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, load_settings
-from app.extract import ExtractedDocument, detect_injection_warnings, extract_fetched_page, extract_page
+from app.extract import (
+    ExtractedDocument,
+    detect_injection_warnings,
+    detect_replaced_text,
+    extract_fetched_page,
+    extract_page,
+)
 from app.llm import RateLimitError, answer_from_chunks, verify_claim
 from app.ranker import (
     PageInput,
@@ -99,6 +106,8 @@ class EvidenceResponse(BaseModel):
     tokens_after: int
     latency_ms: int
     locked: bool = False
+    source_date: str = "unknown"
+    replaced: bool = False
 
 
 class FindRequest(BaseModel):
@@ -118,6 +127,7 @@ class FindResultItem(BaseModel):
     trust_score: float
     trust_explanation: str
     why_it_fits: str
+    replaced: bool = False
 
 
 class FindResponse(BaseModel):
@@ -278,7 +288,9 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     for skipped in fetch_result.skipped:
         warnings.append(f"Skipped {skipped.url}: {skipped.reason}")
 
+    hit_dates = {hit.url: hit.published_date for hit in fetch_result.hits if hit.published_date}
     page_inputs: list[PageInput] = []
+    page_meta_by_url: dict[str, tuple[str, bool]] = {}
     tokens_before = 0
     for page in fetch_result.pages:
         doc = extract_fetched_page(page)
@@ -287,8 +299,18 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         if doc.is_locked:
             warnings.append(f"Skipped locked page {page.final_url}: {doc.lock_reason}")
             continue
+        resolved_date = doc.published_date or hit_dates.get(page.final_url) or hit_dates.get(page.url) or ""
+        page_meta_by_url[page.final_url] = (resolved_date or "unknown", doc.is_replaced)
         if doc.clean_text.strip():
-            page_inputs.append(PageInput(url=page.final_url, title=doc.title, clean_text=doc.clean_text))
+            page_inputs.append(
+                PageInput(
+                    url=page.final_url,
+                    title=doc.title,
+                    clean_text=doc.clean_text,
+                    published_date=resolved_date,
+                    is_replaced=doc.is_replaced,
+                )
+            )
 
     rank_query = expanded_query if payload.role.strip() else payload.query
     top_chunks = rank_chunks(rank_query, page_inputs, top_k=5)
@@ -334,6 +356,7 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"LLM API request failed: {exc}") from exc
 
+    source_date, source_replaced = page_meta_by_url.get(final_url, ("unknown", False))
     tokens_after = estimate_tokens(final_answer) + estimate_tokens(final_passage)
     latency_ms = int((time.perf_counter() - started) * 1000)
     return EvidenceResponse(
@@ -345,6 +368,8 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        source_date=source_date,
+        replaced=source_replaced,
     )
 
 
@@ -419,6 +444,11 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         score -= 0.15
         reasons.append("instruction-like snippet (-0.15)")
 
+    is_replaced, replaced_reason = detect_replaced_text(hit.snippet, title=hit.title)
+    if is_replaced:
+        score -= 0.25
+        reasons.append("replaced/outdated (-0.25)")
+
     trust_score = round(min(max(score, 0.0), 1.0), 2)
 
     role_score, role_matches = score_role_fit(
@@ -432,6 +462,8 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
     overlap = sorted(query_terms & hit_terms)
     fit_parts: list[str] = []
+    if is_replaced:
+        fit_parts.append(f"[REPLACED] {replaced_reason}")
     if role.strip():
         fit_parts.append(f"role={role.strip()}")
     if role_matches:
@@ -444,6 +476,13 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         preview = " ".join(hit.snippet.split())[:140]
         fit_parts.append(preview)
 
+    freshness_bonus = 0.0
+    if not is_replaced and date_value != "unknown":
+        year_match = re.match(r"^(20\d{2})", date_value)
+        if year_match:
+            yr = int(year_match.group(1))
+            freshness_bonus = 0.25 if yr >= 2026 else (0.12 if yr == 2025 else 0.0)
+
     item = FindResultItem(
         url=hit.url,
         title=hit.title or host,
@@ -451,8 +490,9 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         trust_score=trust_score,
         trust_explanation=", ".join(reasons),
         why_it_fits="; ".join(fit_parts) if fit_parts else "Search result for query",
+        replaced=is_replaced,
     )
-    sort_key = (role_score * 1.5) + hit.score + trust_score
+    sort_key = (role_score * 1.5) + hit.score + trust_score + freshness_bonus - (0.6 if is_replaced else 0.0)
     return sort_key, item
 
 
@@ -520,6 +560,8 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        source_date=doc.published_date or "unknown",
+        replaced=doc.is_replaced,
     )
 
 

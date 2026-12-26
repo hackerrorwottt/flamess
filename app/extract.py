@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import math
 import re
 
@@ -69,6 +70,13 @@ LOCKED_PHRASES = (
 )
 
 
+REPLACED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(is\s+deprecated|deprecated\s+(?:in\s+favor\s+of|since|version)|no\s+longer\s+(?:maintained|supported))\b", re.I),
+    re.compile(r"\b(superseded\s+by|replaced\s+by|has\s+been\s+replaced|archived\s+and\s+read-only)\b", re.I),
+    re.compile(r"\b(legacy\s+(?:documentation|version|guide)|outdated\s+(?:guide|documentation|version)|end\s+of\s+life)\b", re.I),
+)
+
+
 @dataclass(frozen=True)
 class ExtractedDocument:
     """Cleaned text and security warnings extracted from an HTML page."""
@@ -79,6 +87,9 @@ class ExtractedDocument:
     hidden_removed_count: int
     is_locked: bool = False
     lock_reason: str = ""
+    published_date: str | None = None
+    is_replaced: bool = False
+    replaced_reason: str = ""
 
 
 def _parse_declarations(style_text: str) -> dict[str, str]:
@@ -419,10 +430,77 @@ def detect_locked_page(soup: BeautifulSoup, clean_text: str) -> tuple[bool, str]
     return False, ""
 
 
-def extract_page(html: str) -> ExtractedDocument:
+def _normalize_iso_date(raw_value: str) -> str | None:
+    """Extract YYYY-MM-DD from ISO or HTTP date strings."""
+    text = raw_value.strip()
+    if not text:
+        return None
+    iso_match = re.search(r"(?<!\d)(20\d{2}-\d{2}-\d{2})(?!\d)", text)
+    if iso_match:
+        return iso_match.group(1)
+    try:
+        dt = parsedate_to_datetime(text)
+        return dt.strftime("%Y-%m-%d")
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def extract_published_date(soup: BeautifulSoup, last_modified: str | None = None) -> str | None:
+    """Extract publication or last-modified date from meta tags, JSON-LD, <time>, or headers."""
+    meta_keys = (
+        ("property", "article:modified_time"),
+        ("property", "og:updated_time"),
+        ("property", "article:published_time"),
+        ("name", "last-modified"),
+        ("name", "dateModified"),
+        ("name", "datePublished"),
+        ("name", "date"),
+        ("itemprop", "dateModified"),
+        ("itemprop", "datePublished"),
+    )
+    for attr_name, attr_val in meta_keys:
+        tag = soup.find("meta", attrs={attr_name: re.compile(rf"^{re.escape(attr_val)}$", re.I)})
+        if tag and tag.get("content"):
+            norm = _normalize_iso_date(str(tag["content"]))
+            if norm:
+                return norm
+
+    for script_tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw_json = script_tag.string or ""
+        date_match = re.search(r'"(?:dateModified|datePublished)"\s*:\s*"([^"]+)"', raw_json)
+        if date_match:
+            norm = _normalize_iso_date(date_match.group(1))
+            if norm:
+                return norm
+
+    for time_tag in soup.find_all("time"):
+        dt_attr = time_tag.get("datetime") or time_tag.get_text(" ", strip=True)
+        if dt_attr:
+            norm = _normalize_iso_date(str(dt_attr))
+            if norm:
+                return norm
+
+    if last_modified:
+        return _normalize_iso_date(last_modified)
+    return None
+
+
+def detect_replaced_text(text: str, title: str = "") -> tuple[bool, str]:
+    """Flag pages that announce deprecation, supersession, or replacement."""
+    combined = " ".join(f"{title} {text[:2000]}".split())
+    for pattern in REPLACED_PATTERNS:
+        match = pattern.search(combined)
+        if match:
+            snippet = combined[max(0, match.start() - 15) : match.end() + 45].strip()
+            return True, f"Outdated or replaced page marker: {snippet!r}"
+    return False, ""
+
+
+def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDocument:
     """Extract clean main text, headings, and tables while removing hidden/script content."""
     soup = BeautifulSoup(html, "html.parser")
     title = " ".join(soup.title.get_text(" ", strip=True).split()) if soup.title else ""
+    published_date = extract_published_date(soup, last_modified=last_modified)
     class_rules = _parse_style_classes(soup)
 
     body = soup.body or soup
@@ -445,6 +523,10 @@ def extract_page(html: str) -> ExtractedDocument:
     if is_locked and lock_reason:
         warnings.append(lock_reason)
 
+    is_replaced, replaced_reason = detect_replaced_text(clean_text, title=title)
+    if is_replaced and replaced_reason:
+        warnings.append(replaced_reason)
+
     # Deduplicate warnings while preserving order.
     deduped_warnings = list(dict.fromkeys(warnings))
     return ExtractedDocument(
@@ -454,6 +536,9 @@ def extract_page(html: str) -> ExtractedDocument:
         hidden_removed_count=hidden_removed,
         is_locked=is_locked,
         lock_reason=lock_reason,
+        published_date=published_date,
+        is_replaced=is_replaced,
+        replaced_reason=replaced_reason,
     )
 
 
@@ -559,4 +644,4 @@ def extract_fetched_page(page) -> ExtractedDocument:
     """Extract clean text from either an HTML page or a PDF payload."""
     if getattr(page, "content_type", "text/html") == "application/pdf":
         return extract_pdf(page.content_bytes)
-    return extract_page(page.html)
+    return extract_page(page.html, last_modified=getattr(page, "last_modified", None))
