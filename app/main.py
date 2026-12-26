@@ -62,7 +62,7 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 20
+AGENT_INSPECT_MAX_SLICES = 15
 
 app = FastAPI(
     title="Evidence Search",
@@ -935,10 +935,22 @@ def _score_find_hit(
     )
     freshness_bonus = 0.0
     if wants_fresh and not is_replaced and date_value != "unknown":
-        year_match = re.match(r"^(20\d{2})", date_value)
+        year_match = re.match(r"^((?:19|20)\d{2})", date_value)
         if year_match:
             yr = int(year_match.group(1))
-            freshness_bonus = 0.25 if yr >= 2026 else (0.12 if yr == 2025 else 0.0)
+            if yr >= 2026:
+                freshness_bonus = 0.45
+            elif yr == 2025:
+                freshness_bonus = 0.38
+            elif yr == 2024:
+                freshness_bonus = 0.28
+            elif yr >= 2020:
+                freshness_bonus = 0.14
+            elif yr < 2015:
+                freshness_bonus = -0.35
+    if any(tok in query_lower for tok in ("minor series", "minor release", ".0 ", "x.y.0")):
+        if re.search(r"(?:\b\d+\.\d+\.[1-9]\d*\b|_\d+_\d+_[1-9]\d*\.html)", f"{hit.url} {hit.title}"):
+            freshness_bonus -= 0.20
 
     target_years = set(re.findall(r"\b((?:19|20)\d{2})\b", query))
     year_adjustment = 0.0
@@ -1213,10 +1225,10 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
         agent_results = [
             {
                 "url": item.url,
-                "title": item.title[:96],
+                "title": item.title[:72],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:72],
+                "why": item.why_it_fits[:48],
             }
             for item in final_items[:limit]
         ]
@@ -1324,7 +1336,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                             heading_counts.get(h_low, 0) >= 5
                             or (c_kind == "table" and not heading_matches_query)
                         ),
-                        max_len=76,
+                        max_len=60,
                         kind=c_kind,
                     ),
                     "tokens": max(0, estimate_tokens(chunk.text)),

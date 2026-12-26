@@ -460,6 +460,11 @@ async def search_wikipedia(
     client: httpx.AsyncClient | None = None,
 ) -> list[SearchHit]:
     """Query Wikipedia's public search API cleanly as a fast non-blocking supplement."""
+    q_low = (query or "").lower()
+    if re.search(r"\b\d+\.\d+", q_low) and any(
+        kw in q_low for kw in ("release", "released", "releaselog", "changelog", "lts", "notes")
+    ):
+        return []
     words = [w for w in re.findall(r"[A-Za-z0-9'-]+", query) if w.lower() not in WIKI_STOPWORDS]
     srsearch = " ".join(words[:7]) if words else query.strip()
     if not srsearch:

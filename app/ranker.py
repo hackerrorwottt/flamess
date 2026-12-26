@@ -406,8 +406,27 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     query_lower = " ".join(query_tokens)
     tabular_query = bool(query_set & TABULAR_QUERY_TERMS)
     asks_for_changes = any(w in query_set for w in ("change", "changes", "reallocat", "reallocation", "stripped", "doping"))
+    asks_for_dissent = any(w in query_set for w in ("dissent", "dissenting", "concur", "concurring", "separate"))
+    asks_for_release = any(w in query_set for w in ("release", "released", "date", "when", "notes", "announced", "version"))
     adjusted_scores: list[float] = []
     wants_recent = any(w in query_set for w in ("newest", "latest", "recent", "lts", "2024", "2025", "2026"))
+    balance_sheet_markers = (
+        "current assets",
+        "total assets",
+        "total current assets",
+        "cash and cash equivalents",
+        "deferred taxes",
+        "goodwill",
+        "inventories",
+        "property, plant",
+        "total liabilities",
+    )
+    release_date_re = re.compile(
+        r"\b(?:\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+20\d{2}"
+        r"|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+20\d{2}"
+        r"|20\d{2}-\d{2}-\d{2})\b",
+        re.IGNORECASE,
+    )
     for idx, (chunk, tokens, base_score) in enumerate(zip(chunks, corpus_tokens, scores)):
         bonus = 1.0
         token_set = set(tokens)
@@ -415,6 +434,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             coverage = len(query_set & token_set) / len(query_set)
             bonus *= 0.50 + (1.20 * coverage)
         header_preview = " ".join(chunk.text.splitlines()[:2]).lower()
+        chunk_head_250 = chunk.text[:250].lower()
         header_tokens = set(tokenize_for_bm25(f"{chunk.title} {chunk.heading} {header_preview}"))
         if query_set and header_tokens:
             header_hits = len(query_set & header_tokens)
@@ -427,12 +447,34 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             bonus *= 1.35
         if wants_recent and any(yr in f"{clean_heading} {header_preview}" for yr in ("2024", "2025", "2026")):
             bonus *= 1.25
+        if asks_for_release:
+            if clean_heading in {"download", "downloads", "sha1", "sha256", "checksum", "checksums", "mirrors", "sponsors", "contributing"}:
+                bonus *= 0.35
+            elif ("release" in f"{clean_heading} {chunk_head_250}") and release_date_re.search(chunk.text[:350]):
+                bonus *= 1.45
+        if not asks_for_dissent:
+            if any(m in chunk_head_250 for m in ("dissenting", "concurring", "j., dissenting", "j., concurring")):
+                bonus *= 0.55
+            elif any(m in chunk_head_250 for m in ("opinion of the court", "delivered the opinion", "we hold")):
+                bonus *= 1.25
         if tabular_query:
             table_lines = [line for line in chunk.text.splitlines() if line.strip().startswith("|")]
-            if len(table_lines) >= 5:
-                bonus *= 1.65
-            elif table_lines:
+            max_cols = max((line.strip().strip("|").count("|") + 1 for line in table_lines), default=0)
+            if max_cols >= 3 and len(table_lines) >= 12:
+                bonus *= 2.10
+            elif max_cols >= 3 and len(table_lines) >= 5:
+                bonus *= 1.60
+            elif len(table_lines) >= 5:
                 bonus *= 1.25
+            elif table_lines:
+                bonus *= 1.15
+            if table_lines:
+                chunk_low = chunk.text.lower()
+                bs_hits = sum(1 for marker in balance_sheet_markers if marker in chunk_low)
+                if bs_hits >= 3:
+                    bonus *= 1.45
+                if any(kw in clean_heading for kw in ("medal table", "state rankings", "population by state", "balance sheet", "financial position")):
+                    bonus *= 1.30
         if not asks_for_changes and any(p in clean_heading for p in ("changes in medal", "reallocation", "stripped")):
             bonus *= 0.35
         if clean_heading in {"references", "external links", "see also", "notes", "further reading"}:

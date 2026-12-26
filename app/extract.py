@@ -645,20 +645,103 @@ def _normalize_iso_date(raw_value: str) -> str | None:
         return None
 
 
-def extract_published_date(soup: BeautifulSoup, last_modified: str | None = None) -> str | None:
-    """Extract publication or last-modified date from meta tags, JSON-LD, <time>, or headers."""
-    meta_keys = (
-        ("property", "article:modified_time"),
-        ("property", "og:updated_time"),
+_PROSE_MONTHS = {
+    "jan": "01", "january": "01",
+    "feb": "02", "february": "02",
+    "mar": "03", "march": "03",
+    "apr": "04", "april": "04",
+    "may": "05",
+    "jun": "06", "june": "06",
+    "jul": "07", "july": "07",
+    "aug": "08", "august": "08",
+    "sep": "09", "sept": "09", "september": "09",
+    "oct": "10", "october": "10",
+    "nov": "11", "november": "11",
+    "dec": "12", "december": "12",
+}
+_MONTH_ALT = "|".join(sorted(_PROSE_MONTHS.keys(), key=len, reverse=True))
+_URL_DATE_RE = re.compile(
+    rf"(?<!\d)((?:19|20)\d{{2}})[-/](0[1-9]|1[0-2]|{_MONTH_ALT})[-/](0?[1-9]|[12]\d|3[01])(?:/|$|\b)",
+    re.IGNORECASE,
+)
+_PROSE_DMY_RE = re.compile(
+    rf"\b(0?[1-9]|[12]\d|3[01])\s+({_MONTH_ALT})\.?,?\s+((?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+_PROSE_MDY_RE = re.compile(
+    rf"\b({_MONTH_ALT})\.?\s+(0?[1-9]|[12]\d|3[01]),?\s+((?:19|20)\d{{2}})\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_url_date(url: str | None) -> str | None:
+    """Extract YYYY-MM-DD from dated blog/news URL paths such as /2024/12/25/."""
+    if not url:
+        return None
+    m = _URL_DATE_RE.search(url)
+    if not m:
+        return None
+    year, month_raw, day = m.group(1), m.group(2).lower(), int(m.group(3))
+    month = month_raw if month_raw.isdigit() else _PROSE_MONTHS.get(month_raw, "")
+    if not month:
+        return None
+    return f"{year}-{month}-{day:02d}"
+
+
+def _extract_prose_date(text: str) -> str | None:
+    """Extract YYYY-MM-DD from an early article/byline date (e.g. '11 February 2025')."""
+    head = (text or "")[:600]
+    iso_m = re.search(r"(?<!\d)((?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))(?!\d)", head)
+    if iso_m:
+        return iso_m.group(1)
+    dmy = _PROSE_DMY_RE.search(head)
+    if dmy:
+        day, mon, year = int(dmy.group(1)), _PROSE_MONTHS[dmy.group(2).lower()], dmy.group(3)
+        return f"{year}-{mon}-{day:02d}"
+    mdy = _PROSE_MDY_RE.search(head)
+    if mdy:
+        mon, day, year = _PROSE_MONTHS[mdy.group(1).lower()], int(mdy.group(2)), mdy.group(3)
+        return f"{year}-{mon}-{day:02d}"
+    return None
+
+
+def extract_published_date(
+    soup: BeautifulSoup,
+    last_modified: str | None = None,
+    *,
+    base_url: str | None = None,
+    body_text: str = "",
+    content_root: Tag | None = None,
+) -> str | None:
+    """Extract publication date preferring explicit publish metadata and URL/byline dates."""
+    pub_meta_keys = (
         ("property", "article:published_time"),
-        ("name", "last-modified"),
-        ("name", "dateModified"),
+        ("property", "og:published_time"),
         ("name", "datePublished"),
-        ("name", "date"),
-        ("itemprop", "dateModified"),
+        ("name", "pubdate"),
         ("itemprop", "datePublished"),
     )
-    for attr_name, attr_val in meta_keys:
+    for attr_name, attr_val in pub_meta_keys:
+        tag = soup.find("meta", attrs={attr_name: re.compile(rf"^{re.escape(attr_val)}$", re.I)})
+        if tag and tag.get("content"):
+            norm = _normalize_iso_date(str(tag["content"]))
+            if norm:
+                return norm
+
+    # Dated article/news URL paths (/2024/12/25/...) beat server Last-Modified headers or footer dates.
+    url_date = _extract_url_date(base_url)
+    if url_date:
+        return url_date
+
+    mod_meta_keys = (
+        ("property", "article:modified_time"),
+        ("property", "og:updated_time"),
+        ("name", "last-modified"),
+        ("name", "dateModified"),
+        ("name", "date"),
+        ("itemprop", "dateModified"),
+    )
+    for attr_name, attr_val in mod_meta_keys:
         tag = soup.find("meta", attrs={attr_name: re.compile(rf"^{re.escape(attr_val)}$", re.I)})
         if tag and tag.get("content"):
             norm = _normalize_iso_date(str(tag["content"]))
@@ -667,18 +750,23 @@ def extract_published_date(soup: BeautifulSoup, last_modified: str | None = None
 
     for script_tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw_json = script_tag.string or ""
-        date_match = re.search(r'"(?:dateModified|datePublished)"\s*:\s*"([^"]+)"', raw_json)
+        date_match = re.search(r'"(?:datePublished|dateModified)"\s*:\s*"([^"]+)"', raw_json)
         if date_match:
             norm = _normalize_iso_date(date_match.group(1))
             if norm:
                 return norm
 
-    for time_tag in soup.find_all("time"):
+    search_root = content_root or soup
+    for time_tag in search_root.find_all("time"):
         dt_attr = time_tag.get("datetime") or time_tag.get_text(" ", strip=True)
         if dt_attr:
             norm = _normalize_iso_date(str(dt_attr))
             if norm:
                 return norm
+
+    prose_date = _extract_prose_date(body_text)
+    if prose_date:
+        return prose_date
 
     if last_modified:
         return _normalize_iso_date(last_modified)
@@ -719,7 +807,6 @@ def extract_page(
     """Extract clean main text, headings, and tables while removing hidden/script content."""
     soup = BeautifulSoup(html, "html.parser")
     title = " ".join(soup.title.get_text(" ", strip=True).split()) if soup.title else ""
-    published_date = extract_published_date(soup, last_modified=last_modified)
     class_rules = _parse_style_classes(soup)
 
     body = soup.body or soup
@@ -765,6 +852,13 @@ def extract_page(
         content_root = body
 
     clean_text = _render_clean_blocks(content_root, class_rules, base_url=base_url)
+    published_date = extract_published_date(
+        soup,
+        last_modified=last_modified,
+        base_url=base_url,
+        body_text=clean_text,
+        content_root=content_root,
+    )
     visible_warnings = detect_injection_warnings(clean_text, "visible page text")
     warnings.extend(visible_warnings)
     if visible_warnings:
