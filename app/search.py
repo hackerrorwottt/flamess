@@ -109,9 +109,9 @@ async def _default_resolve_host_ips(host: str, port: int | None) -> list[str]:
 
 
 def _is_test_injection_url(parsed, test_injection_path: str) -> bool:
-    """Return True only when URL points to the local /test-injection fixture."""
+    """Return True only when URL points to allowed local test fixtures."""
     host = (parsed.hostname or "").rstrip(".").lower()
-    return host in LOOPBACK_HOSTS and parsed.path == test_injection_path
+    return host in LOOPBACK_HOSTS and parsed.path in {test_injection_path, "/test-locked"}
 
 
 async def validate_fetch_url(
@@ -169,20 +169,29 @@ async def fetch_page(
     allow_test_injection: bool = False,
     test_injection_path: str = "/test-injection",
     resolver: ResolverFn | None = None,
+    cookie_header: str = "",
 ) -> FetchedPage:
-    """Fetch a single URL safely, validating every redirect hop."""
+    """Fetch a single URL safely, validating redirects and scoping cookies to the initial host."""
     current_url = await validate_fetch_url(
         url,
         allow_test_injection=allow_test_injection,
         test_injection_path=test_injection_path,
         resolver=resolver,
     )
+    initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+    scoped_cookie = cookie_header.strip()
 
     for _ in range(MAX_REDIRECTS + 1):
+        current_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
+        headers = {"User-Agent": "EvidenceSearchBot/0.1"}
+        # Never forward cookies to a different domain, including across redirects.
+        if scoped_cookie and current_host == initial_host:
+            headers["Cookie"] = scoped_cookie
+
         response = await client.get(
             current_url,
             follow_redirects=False,
-            headers={"User-Agent": "EvidenceSearchBot/0.1"},
+            headers=headers,
         )
         if response.status_code in {301, 302, 303, 307, 308}:
             location = response.headers.get("location")
@@ -201,6 +210,9 @@ async def fetch_page(
                 resolver=resolver,
             )
             continue
+
+        if response.status_code in {401, 403}:
+            raise PermissionError(f"Page is locked (HTTP {response.status_code} authentication required)")
 
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
@@ -224,6 +236,7 @@ async def fetch_pages_parallel(
     allow_test_injection: bool = False,
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
+    cookie_header: str = "",
 ) -> tuple[list[FetchedPage], list[SkippedURL]]:
     """Fetch candidate URLs in parallel, skipping blocked, unsafe, or timed-out pages."""
     cfg = settings or load_settings()
@@ -236,6 +249,7 @@ async def fetch_pages_parallel(
                 allow_test_injection=allow_test_injection,
                 test_injection_path=cfg.test_injection_path,
                 resolver=resolver,
+                cookie_header=cookie_header if len(urls) == 1 else "",
             )
             for url in urls
         ]

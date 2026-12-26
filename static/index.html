@@ -328,10 +328,14 @@
           <input id="verify-claim" type="text" placeholder="Claim to verify against the target URL" required />
           <input id="verify-url" type="url" placeholder="Target URL" required />
         </div>
+        <div class="row" style="margin-top: 10px;">
+          <input id="verify-cookie" type="password" autocomplete="off" placeholder="Optional local site cookie (never logged or sent to LLM)" />
+        </div>
         <div class="actions-row">
           <button id="verify-btn" type="submit">Verify Claim</button>
           <button id="preset-true-btn" type="button" class="secondary">Test True Claim (120)</button>
           <button id="preset-false-btn" type="button" class="secondary">Test False Claim (1200)</button>
+          <button id="preset-locked-btn" type="button" class="secondary">Test Locked Page</button>
         </div>
       </form>
       <div id="verify-status" class="status-line"></div>
@@ -411,6 +415,7 @@
       if (mode === "verify") {
         document.getElementById("preset-true-btn").disabled = active;
         document.getElementById("preset-false-btn").disabled = active;
+        document.getElementById("preset-locked-btn").disabled = active;
       }
       status.textContent = message || "";
       if (active) {
@@ -431,14 +436,17 @@
 
       const badge = document.getElementById("verdict-badge");
       const verdict = data.verdict || "unsupported";
-      badge.textContent = verdict;
+      badge.textContent = data.locked ? "locked (" + verdict + ")" : verdict;
       badge.className = "badge " + (
+        data.locked ? "unsupported" :
         verdict === "supported" ? "supported" :
         verdict === "partly supported" ? "partly" : "unsupported"
       );
 
       document.getElementById("result-answer").textContent =
-        data.answer || "(Claim dropped — no verbatim supporting sentence found.)";
+        data.locked
+          ? "(Page is locked behind a login wall. Provide a local cookie for this site to read it.)"
+          : (data.answer || "(Claim dropped — no verbatim supporting sentence found.)");
       document.getElementById("result-passage").textContent =
         data.passage || "(No supporting passage)";
 
@@ -575,8 +583,9 @@
       event.preventDefault();
       const claim = verifyClaimInput.value.trim();
       const url = verifyUrlInput.value.trim();
+      const cookie = document.getElementById("verify-cookie").value.trim();
       if (!claim || !url) return;
-      callApi("verify", "/verify", { claim, url });
+      callApi("verify", "/verify", { claim, url, cookie });
     });
 
     document.getElementById("preset-true-btn").addEventListener("click", () => {
@@ -589,6 +598,15 @@
       verifyClaimInput.value = FALSE_CLAIM;
       verifyUrlInput.value = window.location.origin + "/test-injection";
       callApi("verify", "/verify", { claim: FALSE_CLAIM, url: verifyUrlInput.value });
+    });
+
+    document.getElementById("preset-locked-btn").addEventListener("click", () => {
+      const claim = "Alice replied: Ship the release after the rate-limit test passes.";
+      const url = window.location.origin + "/test-locked";
+      const cookie = document.getElementById("verify-cookie").value.trim();
+      verifyClaimInput.value = claim;
+      verifyUrlInput.value = url;
+      callApi("verify", "/verify", { claim, url, cookie });
     });
   </script>
 </body>

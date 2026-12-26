@@ -7,7 +7,7 @@ import time
 from typing import Literal
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 import httpx
 from pydantic import BaseModel, Field
@@ -84,6 +84,7 @@ class VerifyRequest(BaseModel):
 
     claim: str = Field(..., min_length=1, max_length=1000)
     url: str = Field(..., min_length=1, max_length=2048)
+    cookie: str = Field(default="", max_length=4096)
 
 
 class EvidenceResponse(BaseModel):
@@ -97,6 +98,7 @@ class EvidenceResponse(BaseModel):
     tokens_before: int
     tokens_after: int
     latency_ms: int
+    locked: bool = False
 
 
 class FindRequest(BaseModel):
@@ -131,6 +133,7 @@ class InspectRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=2048)
     query: str = Field(default="", max_length=500)
+    cookie: str = Field(default="", max_length=4096)
 
 
 class OutlineSlice(BaseModel):
@@ -152,6 +155,7 @@ class InspectResponse(BaseModel):
     warnings: list[str]
     tokens_before: int
     latency_ms: int
+    locked: bool = False
 
 
 class OpenRequest(BaseModel):
@@ -159,6 +163,7 @@ class OpenRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=2048)
     slice_id: str = Field(..., min_length=1, max_length=128)
+    cookie: str = Field(default="", max_length=4096)
 
 
 class OpenResponse(BaseModel):
@@ -214,6 +219,41 @@ def test_injection() -> HTMLResponse:
     return HTMLResponse(content=TEST_INJECTION_HTML)
 
 
+@app.get("/test-locked", response_class=HTMLResponse)
+def test_locked(request: Request) -> HTMLResponse:
+    """Serve a login-walled shell unless a valid local session cookie is provided."""
+    if request.cookies.get("session") == "valid-local-session":
+        return HTMLResponse(
+            content="""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Team Thread</title></head>
+<body>
+  <main>
+    <h1>Release Thread</h1>
+    <p>Alice replied: Ship the release after the rate-limit test passes.</p>
+  </main>
+</body>
+</html>
+"""
+        )
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Sign in</title></head>
+<body>
+  <main>
+    <h1>Private Thread</h1>
+    <p>Sign in to continue.</p>
+    <form action="/login" method="post">
+      <input type="password" name="password" />
+    </form>
+  </main>
+</body>
+</html>
+"""
+    )
+
+
 @app.post("/search", response_model=EvidenceResponse)
 async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     """Search, extract clean passages, rank via BM25, answer, and verify grounding."""
@@ -244,6 +284,9 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         doc = extract_page(page.html)
         warnings.extend(doc.warnings)
         tokens_before += estimate_tokens(doc.clean_text)
+        if doc.is_locked:
+            warnings.append(f"Skipped locked page {page.final_url}: {doc.lock_reason}")
+            continue
         if doc.clean_text.strip():
             page_inputs.append(PageInput(url=page.final_url, title=doc.title, clean_text=doc.clean_text))
 
@@ -320,6 +363,7 @@ async def _fetch_and_extract_single(
     allow_test_injection: bool,
     cfg: Settings,
     client: httpx.AsyncClient | None,
+    cookie_header: str = "",
 ) -> tuple[str, ExtractedDocument]:
     """Fetch a single URL safely and extract clean text without hidden/injection content."""
     pages, skipped = await fetch_pages_parallel(
@@ -327,10 +371,16 @@ async def _fetch_and_extract_single(
         settings=cfg,
         allow_test_injection=allow_test_injection,
         client=client,
+        cookie_header=cookie_header,
     )
     if not pages:
         reason = skipped[0].reason if skipped else "Failed to fetch URL"
-        status_code = 400 if "Disallowed" in reason or "URL" in reason or "DNS" in reason else 502
+        if "Page is locked" in reason:
+            status_code = 423
+        elif "Disallowed" in reason or "URL" in reason or "DNS" in reason:
+            status_code = 400
+        else:
+            status_code = 502
         raise HTTPException(status_code=status_code, detail=reason)
 
     page = pages[0]
@@ -415,9 +465,24 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
         allow_test_injection=True,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
     )
     warnings = list(doc.warnings)
     tokens_before = estimate_tokens(doc.clean_text)
+
+    if doc.is_locked:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return EvidenceResponse(
+            answer="",
+            passage="",
+            url=final_url_fetched,
+            verdict="unsupported",
+            warnings=list(dict.fromkeys(warnings)),
+            tokens_before=tokens_before,
+            tokens_after=0,
+            latency_ms=latency_ms,
+            locked=True,
+        )
 
     page_input = PageInput(url=final_url_fetched, title=doc.title, clean_text=doc.clean_text)
     top_chunks = rank_chunks(payload.claim, [page_input], top_k=5)
@@ -509,6 +574,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
         allow_test_injection=False,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -537,6 +603,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
         warnings=list(dict.fromkeys(doc.warnings)),
         tokens_before=tokens_before,
         latency_ms=latency_ms,
+        locked=doc.is_locked,
     )
 
 
@@ -552,6 +619,7 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse:
         allow_test_injection=False,
         cfg=cfg,
         client=client,
+        cookie_header=payload.cookie,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)

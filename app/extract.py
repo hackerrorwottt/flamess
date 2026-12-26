@@ -56,6 +56,18 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+LOCKED_PHRASES = (
+    "sign in to continue",
+    "log in to continue",
+    "please sign in",
+    "please log in",
+    "you must be logged in",
+    "login required",
+    "authentication required",
+    "members only",
+)
+
+
 @dataclass(frozen=True)
 class ExtractedDocument:
     """Cleaned text and security warnings extracted from an HTML page."""
@@ -64,6 +76,8 @@ class ExtractedDocument:
     clean_text: str
     warnings: list[str]
     hidden_removed_count: int
+    is_locked: bool = False
+    lock_reason: str = ""
 
 
 def _parse_declarations(style_text: str) -> dict[str, str]:
@@ -315,6 +329,20 @@ def _render_clean_blocks(root: Tag) -> str:
     return "\n\n".join(lines)
 
 
+def detect_locked_page(soup: BeautifulSoup, clean_text: str) -> tuple[bool, str]:
+    """Detect login walls / blank gated shells that return HTTP 200 without real content."""
+    normalized = " ".join(clean_text.split()).lower()
+    word_count = len(normalized.split())
+    has_password_input = soup.find("input", attrs={"type": re.compile(r"^password$", re.I)}) is not None
+
+    matched_phrase = next((phrase for phrase in LOCKED_PHRASES if phrase in normalized), "")
+    if has_password_input and word_count < 160:
+        return True, "Page requires login (password form detected with minimal content)."
+    if matched_phrase and word_count < 120:
+        return True, f"Page appears locked behind a login wall ({matched_phrase!r})."
+    return False, ""
+
+
 def extract_page(html: str) -> ExtractedDocument:
     """Extract clean main text, headings, and tables while removing hidden/script content."""
     soup = BeautifulSoup(html, "html.parser")
@@ -337,6 +365,9 @@ def extract_page(html: str) -> ExtractedDocument:
 
     clean_text = _render_clean_blocks(content_root)
     warnings.extend(detect_injection_warnings(clean_text, "visible page text"))
+    is_locked, lock_reason = detect_locked_page(soup, clean_text)
+    if is_locked and lock_reason:
+        warnings.append(lock_reason)
 
     # Deduplicate warnings while preserving order.
     deduped_warnings = list(dict.fromkeys(warnings))
@@ -345,4 +376,6 @@ def extract_page(html: str) -> ExtractedDocument:
         clean_text=clean_text,
         warnings=deduped_warnings,
         hidden_removed_count=hidden_removed,
+        is_locked=is_locked,
+        lock_reason=lock_reason,
     )
