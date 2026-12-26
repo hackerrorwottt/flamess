@@ -1,0 +1,13 @@
+{
+  "name": "flame",
+  "version": "0.1.0",
+  "description": "Starter Node.js project with built-in test and syntax checks",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "check": "node --check src/index.js test/index.test.js",
+    "test": "node --test"
+  },
+  "keywords": [],
+  "license": "MIT"
+}
