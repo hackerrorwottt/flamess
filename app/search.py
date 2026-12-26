@@ -38,7 +38,15 @@ MAX_REDIRECTS = 5
 ALLOWED_SCHEMES = {"http", "https"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
-ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "text/csv", "text/markdown")
+ALLOWED_CONTENT_TYPES = (
+    "text/html",
+    "application/xhtml+xml",
+    "text/plain",
+    "text/csv",
+    "text/markdown",
+    "text/xml",
+    "application/xml",
+)
 PDF_CONTENT_TYPES = ("application/pdf",)
 
 ResolverFn = Callable[[str, int | None], Awaitable[list[str]]]
@@ -271,10 +279,22 @@ async def fetch_page(
 
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
-        if not _is_allowed_content_type(content_type, allow_pdf=allow_pdf):
+        mime = _normalize_mime(content_type) or "text/html"
+        raw_bytes = response.content if (mime in PDF_CONTENT_TYPES or mime == "application/octet-stream") else b""
+        # Official hosts (govinfo.gov, sec.gov) occasionally serve PDFs as application/octet-stream.
+        sniffed_pdf = (
+            allow_pdf
+            and mime == "application/octet-stream"
+            and (
+                current_url.lower().split("?", 1)[0].endswith(".pdf")
+                or raw_bytes[:5] == b"%PDF-"
+            )
+        )
+        if sniffed_pdf:
+            mime = "application/pdf"
+        elif not _is_allowed_content_type(content_type, allow_pdf=allow_pdf):
             raise ValueError(f"Unsupported content-type: {content_type}")
 
-        mime = _normalize_mime(content_type) or "text/html"
         is_pdf = mime in PDF_CONTENT_TYPES
         fetched = FetchedPage(
             url=url,
@@ -282,7 +302,7 @@ async def fetch_page(
             status_code=response.status_code,
             html="" if is_pdf else response.text,
             content_type=mime,
-            content_bytes=response.content if is_pdf else b"",
+            content_bytes=raw_bytes if is_pdf else b"",
             last_modified=response.headers.get("last-modified"),
             from_cache=False,
         )

@@ -565,6 +565,51 @@ def _looks_like_visual_heading(
     return False
 
 
+_ACTIONABLE_LINK_TEXTS = frozenset({
+    "more", "more...", "details", "release notes", "announcement", "exhibit 13",
+    "annual report", "full opinion", "full text", "pdf", "source", "study",
+    "paper", "download", "changelog", "opinion", "here", "link", "notes",
+})
+_ACTIONABLE_HREF_PARTS = (
+    "ex13", "ex-13", "ex_13", "_d2.htm", "/releaselog/", "/news/",
+    "/release", "ussc_pro_", "/supremecourt/text/", "/opinions/",
+)
+
+
+def _append_key_links(block: Tag, text: str, base_url: str | None) -> str:
+    """Append resolved URLs for actionable filing/opinion/release/study links in prose or lists."""
+    if not base_url:
+        return text
+    found: list[str] = []
+    seen: set[str] = set()
+    for anchor in block.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        label = " ".join(anchor.get_text(" ", strip=True).split()).lower()
+        low_href = href.lower()
+        href_path = low_href.split("?", 1)[0].split("#", 1)[0]
+        is_key = (
+            label in _ACTIONABLE_LINK_TEXTS
+            or "exhibit 13" in label
+            or "annual report" in label
+            or href_path.endswith(".pdf")
+            or any(part in low_href for part in _ACTIONABLE_HREF_PARTS)
+        )
+        if not is_key:
+            continue
+        resolved = urljoin(base_url, href)
+        if not resolved.startswith(("http://", "https://")) or resolved in text or resolved in seen:
+            continue
+        seen.add(resolved)
+        found.append(resolved)
+        if len(found) >= 3:
+            break
+    if not found:
+        return text
+    return f"{text} (" + ", ".join(found) + ")"
+
+
 def _render_clean_blocks(
     root: Tag,
     class_rules: dict[str, dict[str, str]] | None = None,
@@ -611,6 +656,7 @@ def _render_clean_blocks(
                 else:
                     text = " ".join(child.get_text(" ", strip=True).split())
                     if text:
+                        text = _append_key_links(child, text, base_url)
                         if child.name == "li":
                             lines.append(f"- {text}")
                         elif _looks_like_visual_heading(child, rules, text):
@@ -959,7 +1005,8 @@ def extract_pdf(pdf_bytes: bytes) -> ExtractedDocument:
     except Exception as exc:
         raise ValueError(f"Failed to parse PDF: {exc}") from exc
 
-    title = str((doc.metadata or {}).get("title") or "").strip()
+    doc_meta = dict(doc.metadata or {})
+    title = str(doc_meta.get("title") or "").strip()
     sections: list[str] = []
     try:
         large_pdf = len(doc) > 30
@@ -994,11 +1041,23 @@ def extract_pdf(pdf_bytes: bytes) -> ExtractedDocument:
 
     clean_text = "\n\n".join(s for s in sections if s.strip())
     warnings = detect_injection_warnings(clean_text, "PDF content")
+    pdf_date: str | None = None
+    try:
+        meta = doc_meta or {}
+        for key in ("modDate", "creationDate"):
+            raw_dt = str(meta.get(key) or "")
+            m = re.search(r"D:((?:19|20)\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", raw_dt)
+            if m:
+                pdf_date = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+                break
+    except Exception:
+        pdf_date = None
     return ExtractedDocument(
         title=title,
         clean_text=clean_text,
         warnings=list(dict.fromkeys(warnings)),
         hidden_removed_count=0,
+        published_date=pdf_date,
     )
 
 

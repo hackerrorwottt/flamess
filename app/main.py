@@ -42,6 +42,7 @@ from app.ranker import (
     rank_chunks,
     score_chunks,
     tokenize_for_bm25,
+    _light_stem,
 )
 from app.roles import expand_query_for_role, score_role_fit
 from app.spam import assess_source_quality
@@ -1396,14 +1397,16 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             if h_key:
                 heading_counts[h_key] = heading_counts.get(h_key, 0) + 1
 
-        query_tok_set = set(tokenize_for_bm25(payload.query))
+        query_tok_set = {_light_stem(t) for t in tokenize_for_bm25(payload.query)}
         agent_outline = []
         for chunk in top_chunks:
             if not chunk.slice_id:
                 continue
             c_kind = _chunk_kind(chunk.text)
             h_low = chunk.heading.lstrip("# ").strip().lower()
-            heading_matches_query = bool(query_tok_set and (query_tok_set & set(tokenize_for_bm25(h_low))))
+            heading_matches_query = bool(
+                query_tok_set and (query_tok_set & {_light_stem(t) for t in tokenize_for_bm25(h_low)})
+            )
             agent_outline.append(
                 {
                     "slice_id": chunk.slice_id[:200],
@@ -1412,10 +1415,10 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                         chunk,
                         doc.title,
                         force_preview=(
-                            heading_counts.get(h_low, 0) >= 5
+                            heading_counts.get(h_low, 0) >= 3
                             or (c_kind == "table" and not heading_matches_query)
                         ),
-                        max_len=48,
+                        max_len=68,
                         kind=c_kind,
                     ),
                     "tokens": max(0, estimate_tokens(chunk.text)),

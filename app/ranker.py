@@ -70,6 +70,12 @@ LOW_QUALITY_WRAPPER_HOSTS = (
     "docs.pythonlang.cn",
     "filings.tools",
     "dev.form10.querx.io",
+    "form10k.levelfields.ai",
+    "releaserun.com",
+    "study.com",
+    "biography.com",
+    "publicnow.com",
+    "thissportlife.com",
     "softotic.com",
     "britannica.com",
     "fifa.com",
@@ -489,7 +495,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             bonus *= 0.50 + (1.20 * coverage)
         header_preview = " ".join(chunk.text.splitlines()[:2]).lower()
         chunk_head_250 = chunk.text[:250].lower()
-        header_tokens = set(tokenize_for_bm25(f"{chunk.title} {chunk.heading} {header_preview}"))
+        header_tokens = {_light_stem(t) for t in tokenize_for_bm25(f"{chunk.title} {chunk.heading} {header_preview}")}
         if query_set and header_tokens:
             header_hits = len(query_set & header_tokens)
             if header_hits:
@@ -497,7 +503,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
         clean_heading = chunk.heading.lstrip("# ").strip().lower()
         if len(clean_heading) >= 8 and clean_heading in query_lower:
             bonus += 1.40
-        if idx == 0 and any(w in query_set for w in ("paid", "plan", "price", "pricing", "born", "birth", "overview")):
+        if idx == 0 and any(w in full_query_set for w in ("paid", "plan", "price", "pricing", "born", "birth", "overview")):
             bonus *= 1.35
         if wants_recent and any(yr in f"{clean_heading} {header_preview}" for yr in ("2024", "2025", "2026")):
             bonus *= 1.25

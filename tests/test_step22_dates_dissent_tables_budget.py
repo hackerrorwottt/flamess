@@ -302,7 +302,7 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert len(outline) <= AGENT_INSPECT_MAX_SLICES
                 assert AGENT_INSPECT_MAX_SLICES == 15
                 for sl in outline:
-                    assert len(sl["title"]) <= 48
+                    assert len(sl["title"]) <= 68
 
     asyncio.run(run())
     app.state.http_client = None
