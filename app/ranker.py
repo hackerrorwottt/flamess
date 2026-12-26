@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 import math
 import re
 from urllib.parse import urlparse
@@ -494,7 +495,9 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     asks_for_dissent = any(w in full_query_set for w in ("dissent", "dissenting", "concur", "concurring", "separate"))
     asks_for_release = any(w in full_query_set for w in ("release", "released", "date", "when", "notes", "announced", "version"))
     adjusted_scores: list[float] = []
-    wants_recent = any(w in full_query_set for w in ("newest", "latest", "recent", "lts", "2024", "2025", "2026"))
+    asks_recent = any(w in full_query_set for w in ("newest", "latest", "recent", "lts", "current", "supported", "2024", "2025", "2026"))
+    asks_future_or_eol = any(w in full_query_set for w in ("future", "roadmap", "upcoming", "unsupported", "eol", "deprecated", "legacy", "old"))
+    wants_recent = asks_recent and not asks_future_or_eol
     balance_sheet_markers = (
         "current assets",
         "total assets",
@@ -530,8 +533,28 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             bonus += 1.40
         if idx == 0 and any(w in full_query_set for w in ("paid", "plan", "price", "pricing", "born", "birth", "overview")):
             bonus *= 1.35
-        if wants_recent and any(yr in f"{clean_heading} {header_preview}" for yr in ("2024", "2025", "2026")):
-            bonus *= 1.25
+        if wants_recent:
+            current_yr = date.today().year
+            if any(
+                bad_h in clean_heading
+                for bad_h in ("future roadmap", "upcoming", "unsupported", "end-of-life", "end of life", "historical release")
+            ):
+                bonus *= 0.35
+            else:
+                chunk_years = [int(y) for y in re.findall(r"\b((?:19|20)\d{2})\b", chunk.text[:900])]
+                released_years = [y for y in chunk_years if y <= current_yr]
+                if released_years:
+                    max_yr = max(released_years)
+                    if max_yr >= current_yr:
+                        bonus *= 1.95
+                    elif max_yr == current_yr - 1:
+                        bonus *= 1.55
+                    elif max_yr == current_yr - 2:
+                        bonus *= 1.30
+                    elif max_yr <= current_yr - 11:
+                        bonus *= 0.25
+                elif any(str(current_yr - d) in f"{clean_heading} {header_preview}" for d in (0, 1, 2)):
+                    bonus *= 1.25
         if asks_for_release:
             if clean_heading in {"download", "downloads", "sha1", "sha256", "checksum", "checksums", "mirrors", "sponsors", "contributing"}:
                 bonus *= 0.35
@@ -560,7 +583,19 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
                     bonus *= 2.25 if (asks_balance_sheet and bs_hits >= 4) else 1.45
                 if asks_balance_sheet and "statement of financial position" in chunk_low:
                     bonus *= 1.50
-                if any(kw in clean_heading for kw in ("medal table", "state rankings", "population by state", "balance sheet", "financial position")):
+                if any(
+                    kw in clean_heading
+                    for kw in (
+                        "medal table",
+                        "state rankings",
+                        "population by state",
+                        "balance sheet",
+                        "financial position",
+                        "final standings",
+                        "final ranking",
+                        "tournament ranking",
+                    )
+                ):
                     bonus *= 1.30
         if not asks_for_changes and any(p in clean_heading for p in ("changes in medal", "reallocation", "stripped")):
             bonus *= 0.35

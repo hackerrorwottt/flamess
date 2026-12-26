@@ -832,7 +832,11 @@ def _derive_slice_title(
             if kind != "table":
                 break
 
-    chosen_lines = table_lines[:2] if (kind == "table" and table_lines) else (body_lines or table_lines)[:2]
+    if kind == "table" and len(table_lines) >= 2 and force_preview and drop_repeated_prefix:
+        # For split multi-chunk tables sharing the same header row, surface the first data row (e.g. version + date).
+        chosen_lines = [table_lines[1]]
+    else:
+        chosen_lines = table_lines[:2] if (kind == "table" and table_lines) else (body_lines or table_lines)[:2]
     preview = " — ".join(chosen_lines).strip()
     if drop_repeated_prefix and preview:
         return preview[:max_len]
