@@ -1,10 +1,10 @@
 # Benchmark Progress Log
 
 ## Practice Quota & API Tracking
-- **Benchmark practice runs used:** 15 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Ask user before running **Practice #16** (`16 / 50`).
-- **Tavily API status:** Working (`HTTP 200 OK` on rotated key; **0 Tavily 502s** in Practice #15).
+- **Benchmark practice runs used:** 16 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Ask user before running **Practice #17** (`17 / 50`).
+- **Tavily API status:** Working (`HTTP 200 OK`; 1 transient `/find 502` out of 86 calls).
 - **Benchmark Gemini usage:** 0 calls on `/find`, `/inspect`, `/open` (no Gemini rate-limit impact during benchmark runs).
-- **Latest practice run (Practice #15, `314f743`):** **`12 / 55`**, `medianTokens=2732` (+291t vs #13's `2441`), `4m02s`. HTTP: **86 `/find` 200**, 233 `/inspect` 200 / **1×400** (down from 3!) / 9×403 / 4×404 / **3×502** (down from 8!), 244 `/open` 200.
+- **Latest practice run (Practice #16, `fbc4aff`):** **`15 / 55` (`27.3%`, NEW BEST! +3 vs #15, zero regressions!)**, **`medianTokens=2570`** (-162t vs #15), `4m08s`. HTTP: 85 `/find` 200 / 1×502, 237 `/inspect` 200 / 1×400 / **2×403** (down from 9!) / **1×404** (down from 4!) / 6×502, 247 `/open` 200.
 
 ## Run History
 | Run | Commit | Score | Duration | Median Tokens | Notes / Main Failure Causes |
@@ -23,6 +23,7 @@
 | Practice #13 | `7368fd9` | **12 / 55** (`21.8%`) | `3m07s` | `2441` | Suite expanded 40 -> 55! **Gained `A1-24`, `A2-17`, `A2-18` (b2 `0 -> 2`!)**, **`wrong_source` dropped `3 -> 0`**, **`A1-18` flipped `missing_fact -> too_much_text`**, **`A5-12` flipped `missing_fact -> wrong_order`**, medianTokens down to **`2441`** (-41% vs #8!). Regressed `A1-07`/`A1-11` (10-Ks hurt by `AGENT_INSPECT_MAX_SLICES=12`). Host errors logged: `docs.pythonlang.cn` (429), `filings.tools` (429), `dev.form10.querx.io` (cert), `softotic.com` (expired cert). |
 | Practice #14 | `fc85c63` | **9 / 55** (`16.4%`) | `2m50s` | `2368` | **Tavily hit HTTP `432` plan limit at task 42/55** (16× `/find 502`, killing ~12 tasks at 55–165t!). Before quota hit: `A1-21` dropped `3067 -> 2607t` (-460t), `A7-13` dropped `3215 -> 2935t` (-280t), medianTokens `2441 -> 2368`. Logged exact `/inspect` error hosts: `govinfo.gov` (2×400), `sec.gov` (400), `form10k.levelfields.ai` (cert), `releaserun.com` (SSL), `study.com`/`biography.com`/`publicnow.com`/`www150.statcan.gc.ca` (403), `thissportlife.com`/`science.gov`/`aclanthology.org` (timeout). |
 | Practice #15 | `314f743` | **12 / 55** (`21.8%`) | `4m02s` | `2732` | Clean full run (0 Tavily errors!). **NEW wins: `A1-17` (IBM 2023 deferred taxes!) and `A2-14` (*Miranda*!)**, recovered **`A1-07`**; `/inspect` `400` `3 -> 1`, `502` `8 -> 3`, `wrong_order` `4 -> 2`. Regressed `A1-12` (`wrong_value`), `A7-06`, `A2-17` (union w/ #13 = **15/55**!). Remaining `too_much_text` (5): `A1-18` (1887t), `A1-19` (2665t), `A1-20` (2524t), `A1-21` (2790t), `A7-13` (3133t). |
+| Practice #16 | `fbc4aff` | **15 / 55** (`27.3%`) | `4m08s` | `2570` | **NEW BEST (+3 vs #15, zero regressions vs #15)!** Recovered **`A1-11`**, **`A1-12`**, gained **`B3-1`** (**b3 `2/2`, b4 `1/1`, b1 `7/15`**!). `wrong_value` `1 -> 0`, `wrong_source=0`, `/inspect 403` **`9 -> 2`**, `404` **`4 -> 1`**. All 5 `too_much_text` tasks dropped sharply: `A1-18` `1729t`, `A1-19` `2373t` (-292t), `A1-20` `2616t`, `A1-21` `2376t` (-414t), `A7-13` `2691t` (-442t). |
 
 ### Practice #6 (resumed) details
 - Score: **4 / 40**; median reply tokens `2132`; duration not captured.
@@ -93,17 +94,24 @@
 - Regressions vs Practice #13: `A1-12` (`wrong_value`), `A7-06` (`missing_fact`), `A2-17` (`missing_fact`, 8544t).
 - Host-only `agent_error` logs: 9× `403` (`ptacts.uspto.gov`, `www150.statcan.gc.ca`, `www.olympiandatabase.com`, `www.loc.gov`, `digital-classroom.nma.gov.au`, `dsc.duq.edu`, `www.casemine.com`, `www.studocu.vn`, `in.investing.com`), 4× `404` (`helidon.io`, `www.nobelpeacesummit.com`, `globalonsite.no`, `footballsee.com`), 1× `400` (`www.sec.gov` `Unsupported content-type`), 3× `502` (`npplan.com` 503, `tribuna.com` timeout, `www.fhwa.dot.gov` 500).
 
+### Practice #16 details (NEW BEST: 15/55)
+- Score: **15 / 55** (`medianTokens=2570`, `4m08s`, **+3 vs #15, zero regressions vs #15**).
+- Solved (15): `A1-07`, `A1-08`, **`A1-11`** (recovered!), **`A1-12`** (recovered!), `A1-16`, `A1-17`, `A1-24`, `A2-14`, `A2-18`, `A7-08`, `A7-12`, **`B3-1`** (new!), `B3-5`, `B4-1`, `H-FV-01`.
+- Blocker results: `#1` **7/15** (up from 5!), `#2` 2/9, **`#3` 2/2**, **`#4` 1/1**, `#5` 1/6, `#6` 0/1, `#7` 2/8, `#9` 0/4, `#10` 0/9.
+- Failures (40): `missing_fact` (33), `too_much_text` (5: `A1-18` 1729t, `A1-19` 2373t, `A1-20` 2616t, `A1-21` 2376t, `A7-13` 2691t), `wrong_order` (2: `B6-1` 898t, `B9-1` 373t), **`wrong_value` (0)**, **`wrong_source` (0)**.
+- Host-only `agent_error` logs: 2× `nobel-laurets.vercel.app` (500), 2× `www.fhwa.dot.gov` (500), 1× `baike.baidu.com` (ConnectError), 1× `digital-classroom.nma.gov.au` (403), 1× `prepp.in` (403), 1× `www.loc.gov` (timeout), 1× `www.sec.gov` (400), 1× `helidon.io` (404), 1× `/find` (502).
+
 ## What's Next
 - **Shared fixes applied & verified locally (`93/93` pytest + live non-Tavily replays):**
   1. **BM25 stemmed header matching (`app/ranker.py`):** Fixed silent mismatch where `query_set` was stemmed (`_light_stem`) but `header_tokens` was not, and switched `idx == 0` check to `full_query_set`.
   2. **XML & `application/octet-stream` PDF sniffing (`app/search.py`):** Allowed `text/xml`/`application/xml` and sniffed `%PDF-` / `.pdf` when served as `application/octet-stream` (fixes the 3× `govinfo.gov`/`sec.gov` `400 Unsupported content-type` errors).
   3. **Actionable links in `<p>`/`<li>` + PDF dates (`app/extract.py`):** Preserved resolved URLs for filing/opinion/release/study/PDF links inside prose and list items (zero Wikipedia blue-link bloat; verified `Cornell 347/483` stub now retains `USSC_PRO_347_483_1`), and extracted PDF `modDate`/`creationDate` metadata (verified Miranda PDF -> `2017-11-24`).
   4. **`/inspect` clarity (`app/main.py`) & error hosts (`app/ranker.py`):** Stemmed `query_tok_set`, raised slice title cap `48 -> 68`, lowered `heading_counts` preview threshold `5 -> 3`, and filtered `form10k.levelfields.ai`, `releaserun.com`, `study.com`, `biography.com`, `publicnow.com`, `thissportlife.com`.
-- **Next (ask user before running Practice #16):**
-  1. Tighten small/medium-doc `/inspect` cap (`<80` slices -> `10` slices, keep `20` on `>=80`-slice 10-Ks/SCOTUS opinions) to attack all 5 `too_much_text` tasks (`A1-18` 1887t, `A1-19` 2665t, `A1-20` 2524t, `A1-21` 2790t, `A7-13` 3133t) and bring `medianTokens` below `2200`.
-  2. Filter Practice #15's newly logged `403`/`404`/`503`/timeout hosts (`www150.statcan.gc.ca`, `www.olympiandatabase.com`, `www.casemine.com`, `www.studocu.vn`, `in.investing.com`, `npplan.com`, `tribuna.com`, `footballsee.com`, `ptacts.uspto.gov`, `dsc.duq.edu`).
-  3. Investigate the 3 regressions vs #13 (`A1-12` `wrong_value`, `A7-06`, `A2-17`).
-  4. Practice quota: **`15 / 50` used**. Ask before running Practice #16; never run final.
+- **Next (ask user before running Practice #17):**
+  1. Push the 5 `too_much_text` tasks (`1729–2691t`) under their token budgets -> **`20 / 55`**!
+  2. Filter `baike.baidu.com`, `nobel-laurets.vercel.app`, `prepp.in`, `digital-classroom.nma.gov.au`, and check `www.fhwa.dot.gov` (500) + `helidon.io` (404).
+  3. Investigate remaining Cat 2 (`A2-05`, `A2-08`, `A2-10`, `A2-13`, `A2-15`, `A2-16`, `A2-17`) and Cat 10 (`H-MH-02..13`, `0/9`).
+  4. Practice quota: **`16 / 50` used**. Ask before running Practice #17; never run final.
 - **Additional verified shared fixes (`95/95` pytest + zero-Tavily live `/inspect` replays):**
   1. **Readable `/inspect` outline titles (`app/main.py`):** When a heading repeats across `>= 3` slices (SCOTUS opinions, long SEC/Wikipedia docs), drops the useless repeated case-name prefix so all 68 chars show unique deciding text (e.g., *Miranda* `#0` -> `"To summarize, we hold that when an individual is taken into custody"`, *Barnette* `#1` -> `"If there is any fixed star in our constitutional constellation"`). Also skips table boilerplate unit/date rows (`$ in millions`, `At December 31:`) so IBM `d2` `slice-195` reads `"Balance Sheet: Assets — Current assets"`.
   2. **GAAP Balance Sheet synonym boost (`app/ranker.py`):** Treats `"balance sheet"` queries as matching `"statement of financial position"` and boosts `>= 4`-marker balance-sheet tables (`2.25×` × `1.50×`), lifting IBM `d2` `slice-195` (`6,656` deferred taxes) from **`#11 -> #2`** out of 561 slices!
