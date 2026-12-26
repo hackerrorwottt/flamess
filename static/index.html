@@ -592,7 +592,11 @@
             a.textContent = item.title || item.url;
             const meta = document.createElement("div");
             meta.style.color = "var(--muted)";
-            meta.textContent = "date: " + item.date + " | trust: " + item.trust_score;
+            meta.textContent =
+              "date: " + item.date + " | trust: " + item.trust_score +
+              (item.spam_flagged ? " [SPAM]" : "") +
+              (item.replaced ? " [REPLACED]" : "") +
+              " (" + item.trust_explanation + ")";
             const fit = document.createElement("div");
             fit.textContent = item.why_it_fits;
             box.appendChild(a);

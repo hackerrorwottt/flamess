@@ -33,6 +33,7 @@ from app.ranker import (
     tokenize_for_bm25,
 )
 from app.roles import expand_query_for_role, score_role_fit
+from app.spam import assess_source_quality
 from app.search import (
     SearchHit,
     fetch_pages_parallel,
@@ -132,6 +133,7 @@ class FindResultItem(BaseModel):
     trust_explanation: str
     why_it_fits: str
     replaced: bool = False
+    spam_flagged: bool = False
 
 
 class FindResponse(BaseModel):
@@ -329,8 +331,7 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         warnings.append(f"Skipped {skipped.url}: {skipped.reason}")
 
     hit_dates = {hit.url: hit.published_date for hit in fetch_result.hits if hit.published_date}
-    page_inputs: list[PageInput] = []
-    page_meta_by_url: dict[str, tuple[str, bool]] = {}
+    extracted_pages: list[tuple[object, ExtractedDocument]] = []
     tokens_before = 0
     for page in fetch_result.pages:
         doc = extract_fetched_page(page)
@@ -339,18 +340,34 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         if doc.is_locked:
             warnings.append(f"Skipped locked page {page.final_url}: {doc.lock_reason}")
             continue
+        if doc.clean_text.strip():
+            extracted_pages.append((page, doc))
+
+    sibling_clean_texts = [doc.clean_text for _, doc in extracted_pages]
+    page_inputs: list[PageInput] = []
+    page_meta_by_url: dict[str, tuple[str, bool]] = {}
+    for page, doc in extracted_pages:
         resolved_date = doc.published_date or hit_dates.get(page.final_url) or hit_dates.get(page.url) or ""
         page_meta_by_url[page.final_url] = (resolved_date or "unknown", doc.is_replaced)
-        if doc.clean_text.strip():
-            page_inputs.append(
-                PageInput(
-                    url=page.final_url,
-                    title=doc.title,
-                    clean_text=doc.clean_text,
-                    published_date=resolved_date,
-                    is_replaced=doc.is_replaced,
-                )
+        quality = assess_source_quality(
+            url=page.final_url,
+            title=doc.title,
+            text=doc.clean_text,
+            raw_html=page.html,
+            sibling_texts=sibling_clean_texts,
+        )
+        if quality.is_spam:
+            warnings.append(f"Low-trust spam/affiliate signals on {page.final_url}: {', '.join(quality.reasons)}")
+        page_inputs.append(
+            PageInput(
+                url=page.final_url,
+                title=doc.title,
+                clean_text=doc.clean_text,
+                published_date=resolved_date,
+                is_replaced=doc.is_replaced,
+                quality_multiplier=quality.rank_multiplier,
             )
+        )
 
     rank_query = expanded_query if payload.role.strip() else payload.query
     top_chunks = rank_chunks(rank_query, page_inputs, top_k=5)
@@ -461,7 +478,13 @@ async def _fetch_and_extract_single(
     return page.final_url, extract_fetched_page(page), page.from_cache
 
 
-def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tuple[float, FindResultItem]:
+def _score_find_hit(
+    hit: SearchHit,
+    query: str,
+    role: str,
+    freshness: str,
+    sibling_snippets: list[str] | None = None,
+) -> tuple[float, FindResultItem]:
     """Compute trust score, explanation, date, and fit summary for a /find result."""
     parsed = urlparse(hit.url)
     host = parsed.hostname or ""
@@ -495,6 +518,15 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         score -= 0.25
         reasons.append("replaced/outdated (-0.25)")
 
+    quality = assess_source_quality(
+        url=hit.url,
+        title=hit.title,
+        text=hit.snippet,
+        sibling_texts=sibling_snippets,
+    )
+    score += quality.trust_delta
+    reasons.extend(quality.reasons)
+
     trust_score = round(min(max(score, 0.0), 1.0), 2)
 
     role_score, role_matches = score_role_fit(
@@ -508,6 +540,10 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
     overlap = sorted(query_terms & hit_terms)
     fit_parts: list[str] = []
+    if quality.is_spam:
+        fit_parts.append("[SPAM/AFFILIATE]")
+    elif quality.is_original:
+        fit_parts.append("[ORIGINAL]")
     if is_replaced:
         fit_parts.append(f"[REPLACED] {replaced_reason}")
     if role.strip():
@@ -537,8 +573,16 @@ def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tu
         trust_explanation=", ".join(reasons),
         why_it_fits="; ".join(fit_parts) if fit_parts else "Search result for query",
         replaced=is_replaced,
+        spam_flagged=quality.is_spam,
     )
-    sort_key = (role_score * 1.5) + hit.score + trust_score + freshness_bonus - (0.6 if is_replaced else 0.0)
+    sort_key = (
+        (role_score * 1.5)
+        + hit.score
+        + trust_score
+        + freshness_bonus
+        - (0.6 if is_replaced else 0.0)
+        - (0.7 if quality.is_spam else 0.0)
+    )
     return sort_key, item
 
 
@@ -637,8 +681,9 @@ async def find_endpoint(payload: FindRequest) -> FindResponse:
     safe_hits, skipped = await filter_safe_hits(hits, settings=cfg)
     warnings = [f"Skipped {item.url}: {item.reason}" for item in skipped]
 
+    sibling_snippets = [hit.snippet for hit in safe_hits]
     scored_items = [
-        _score_find_hit(hit, payload.query, payload.role, payload.freshness)
+        _score_find_hit(hit, payload.query, payload.role, payload.freshness, sibling_snippets)
         for hit in safe_hits
     ]
     scored_items.sort(key=lambda pair: pair[0], reverse=True)

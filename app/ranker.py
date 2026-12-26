@@ -52,6 +52,7 @@ class PageInput:
     clean_text: str
     published_date: str = ""
     is_replaced: bool = False
+    quality_multiplier: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class TextChunk:
     slice_id: str = ""
     published_date: str = ""
     is_replaced: bool = False
+    quality_multiplier: float = 1.0
 
 
 def estimate_tokens(text: str) -> int:
@@ -147,6 +149,7 @@ def chunk_by_heading(page: PageInput, *, max_words_per_chunk: int = 180) -> list
                         slice_id=f"slice-{len(chunks) + 1}",
                         published_date=page.published_date,
                         is_replaced=page.is_replaced,
+                        quality_multiplier=page.quality_multiplier,
                     )
                 )
     return chunks
@@ -182,6 +185,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             slice_id=chunk.slice_id,
             published_date=chunk.published_date,
             is_replaced=chunk.is_replaced,
+            quality_multiplier=chunk.quality_multiplier,
         )
         for chunk, score in zip(chunks, scores)
     ]
@@ -224,6 +228,7 @@ def rank_chunks(
             if prefer_official and is_official_docs_url(c.url):
                 mult *= 1.35
             mult *= _freshness_multiplier(c.published_date, c.is_replaced)
+            mult *= c.quality_multiplier
         adjusted.append(
             TextChunk(
                 url=c.url,
@@ -234,6 +239,7 @@ def rank_chunks(
                 slice_id=c.slice_id,
                 published_date=c.published_date,
                 is_replaced=c.is_replaced,
+                quality_multiplier=c.quality_multiplier,
             )
         )
     adjusted.sort(key=lambda c: c.score, reverse=True)
