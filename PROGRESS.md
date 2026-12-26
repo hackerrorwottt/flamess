@@ -1,9 +1,9 @@
 # Benchmark Progress Log
 
 ## Practice Quota & API Tracking
-- **Benchmark practice runs used:** 12 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **13 / 50**.
+- **Benchmark practice runs used:** 13 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **14 / 50**.
 - **Benchmark Gemini usage:** 0 calls on `/find`, `/inspect`, `/open` (no Gemini rate-limit impact during benchmark runs).
-- **Latest practice run (Practice #12, `1a8e3e3`):** `11 / 40`, **`medianTokens=2664`** (-15% vs #11's `3136`, **-36% vs #8's `4138`**), `2m22s`. HTTP: 59 `/find` 200, 149 `/inspect` 200 / 3×400 / 9×403 / 8×502, 160 `/open` 200.
+- **Latest practice run (Practice #13, `7368fd9`):** `12 / 55` (benchmark expanded from 40 -> 55 tasks!), **`medianTokens=2441`** (**-41% vs #8's `4138`**!), `3m07s`, **`wrong_source: 0`**, **b2 legal `0/6 -> 2/9`** (`A2-17`, `A2-18` solved!). HTTP: 86 `/find` 200, 228 `/inspect` 200 / 3×400 / 9×403 / 2×404 / 8×502, 238 `/open` 200.
 
 ## Run History
 | Run | Commit | Score | Duration | Median Tokens | Notes / Main Failure Causes |
@@ -19,6 +19,7 @@
 | Practice #9 | cap-15 experiment, reverted | **3 / 40** (`7.5%`) | not captured | `721` | Down 8 vs #8. `invalid_reply` (33; zero reply tokens), `missing_fact` (2), `wrong_order` (2). All observed engine responses were HTTP 200; score drop does not establish that the cap caused the invalid replies. Cap rolled back to 10. |
 | Practice #11 | `f8420c2` | **11 / 40** (`27.5%`) | `2m13s` | `3136` | Same score as #7/#8; **median tokens cut 24%** (`4138 -> 3136`), 0 `invalid_reply`, 0 `planted_text`. `missing_fact` (20), `too_much_text` (3: `A1-19`, `A1-21`, `A7-13`), `wrong_source` (3: `A2-14`, `H-MH-04`, `H-MH-08`), `wrong_order` (3: `A5-14`, `B6-1`, `B9-1`). |
 | Practice #12 | `1a8e3e3` | **11 / 40** (`27.5%`) | `2m22s` | `2664` | **Median tokens cut another 15%** (`3136 -> 2664`, -36% vs #8!). **`A1-20` flipped `missing_fact -> too_much_text`!** Now **4** tasks are `too_much_text` (`A1-19` 2879t, `A1-20` 2619t, `A1-21` 3345t, `A7-13` 3499t), `missing_fact` (19), `wrong_source` (3), `wrong_order` (3). 20 failed `/inspect` calls (3×400, 9×403, 8×502). |
+| Practice #13 | `7368fd9` | **12 / 55** (`21.8%`) | `3m07s` | `2441` | Suite expanded 40 -> 55! **Gained `A1-24`, `A2-17`, `A2-18` (b2 `0 -> 2`!)**, **`wrong_source` dropped `3 -> 0`**, **`A1-18` flipped `missing_fact -> too_much_text`**, **`A5-12` flipped `missing_fact -> wrong_order`**, medianTokens down to **`2441`** (-41% vs #8!). Regressed `A1-07`/`A1-11` (10-Ks hurt by `AGENT_INSPECT_MAX_SLICES=12`). Host errors logged: `docs.pythonlang.cn` (429), `filings.tools` (429), `dev.form10.querx.io` (cert), `softotic.com` (expired cert). |
 
 ### Practice #6 (resumed) details
 - Score: **4 / 40**; median reply tokens `2132`; duration not captured.
@@ -66,6 +67,14 @@
 3. **Spam & Originality Ranking (`app/spam.py`, `app/main.py`)**: Broadened listicle/referral detection (`top queues`, `buyer's guide`, `we may earn`, `partner links`, 4-word shingle overlap >= 0.35), boosted measured benchmarks (`p95`, `single node`, `benchmark results`) by `+0.45..0.85`, and sank spam by `-1.20`.
 4. **Visible Unquoted Injection Stripping & CSS Hardening (`app/extract.py`)**: Stripped unquoted agent-directive blocks in visible text (preserving quoted `<blockquote>`/quotes), stripped CSS `/*...*/` comments, and added `position: relative`, `scale: 0`, `content-visibility: hidden`, `overflow: clip`, `margin` shorthand offscreen.
 5. **Domain & Wrapper Cleanup (`app/ranker.py`, `app/main.py`)**: Filtered `britannica.com` (403), `fifa.com` (0-slice SPA), `gofaq.org`, `ml.*`/`/archives/list/` mailing lists, SEC `/ix?doc=` JS shells, and `zh_cn`/`zh_tw`/`id` locales; added `aclanthology.org`/`.0.pdf` front-matter boost & exact proper-noun subject bonus.
+
+### Practice #13 details
+- Score: **12 / 55** (suite expanded 40 -> 55); median reply tokens **`2441`** (down from `2664`); duration `3m07s`.
+- Solved (12): `A1-08`, `A1-12`, `A1-16`, `A1-24`, `A2-17`, `A2-18`, `A7-06`, `A7-08`, `A7-12`, `B3-5`, `B4-1`, `H-FV-01`.
+- Failure reasons (43): `missing_fact` (34), `too_much_text` (5: `A1-18` 1673t, `A1-19` 2741t, `A1-20` 2380t, `A1-21` 3067t, `A7-13` 3215t), `wrong_order` (4: `A5-12` 3524t, `A5-14` 4595t, `B6-1` 949t, `B9-1` 418t), **`wrong_source` (0!)**.
+- Blocker results: #1 4/15, #2 2/9, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 3/8, #9 0/4, #10 0/9.
+- Original-40 regressions: `A1-07` and `A1-11` (both large 10-Ks, hurt when `AGENT_INSPECT_MAX_SLICES` dropped `15 -> 12`).
+- Host-only `agent_error` logs: 9× `403`, 3× `ConnectTimeout`, 3× `Unsupported content-type`, 1× `docs.pythonlang.cn` 429, 1× `filings.tools` 429, 1× `dev.form10.querx.io` cert mismatch, 1× `softotic.com` expired cert, 1× `helidon.io` 404, 1× `globalonsite.no` 404.
 
 ## What's Next
 - **Deep debugging completed after Practice #12 (`11/40`, `medianTokens=2664`, -36% vs #8).** Practice quota still **`12 / 50` used** (no new run spent during debugging!).

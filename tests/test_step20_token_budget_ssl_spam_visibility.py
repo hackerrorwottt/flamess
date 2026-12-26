@@ -7,7 +7,13 @@ import pytest
 from app.cache import clear_all_caches
 from app.config import Settings
 from app.extract import extract_page
-from app.main import AGENT_FIND_MAX_RESULTS, AGENT_INSPECT_MAX_SLICES, FIND_INSPECT_MAX_BYTES, app
+from app.main import (
+    AGENT_FIND_MAX_RESULTS,
+    AGENT_INSPECT_LARGE_DOC_MAX_SLICES,
+    AGENT_INSPECT_MAX_SLICES,
+    FIND_INSPECT_MAX_BYTES,
+    app,
+)
 from app.ranker import PageInput, chunk_by_heading
 import app.search as search_mod
 
@@ -89,7 +95,7 @@ def test_agent_search_enforces_compact_find_and_inspect_token_budgets_and_splits
         "/inspect",
         json={"contract": "agent-search/1", "url": "https://example.org/doc-0", "query": "Section 5"},
     ).json()
-    assert len(insp["outline"]) <= AGENT_INSPECT_MAX_SLICES
+    assert len(insp["outline"]) <= AGENT_INSPECT_LARGE_DOC_MAX_SLICES
     assert any(w["code"] == "partial" for w in insp["warnings"])
 
 

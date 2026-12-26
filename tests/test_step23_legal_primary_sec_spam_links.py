@@ -256,3 +256,30 @@ def test_release_wiki_skip_linkedin_double_slash_and_percent_dedup(monkeypatch: 
 
     asyncio.run(run())
     app.state.http_client = None
+
+
+def test_compact_agent_open_tables_and_blocked_error_hosts() -> None:
+    from app.main import _compact_agent_open_content
+
+    rows = "\n".join(f"| {i} | Country {i} | {30 - i} | {i} | {i} | {30 + i} |" for i in range(1, 35))
+    raw = (
+        "## Medal table\n"
+        "| Rank | NOC | Gold | Silver | Bronze | Total |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        f"{rows}\n"
+        "| 1 | United States | 37 | 24 | 32 | 93 |\n"
+        "Summary paragraph unchanged."
+    )
+    compact = _compact_agent_open_content(raw)
+    assert "|1|United States|37|24|32|93|" in compact
+    assert "| --- |" not in compact
+    assert "Summary paragraph unchanged." in compact
+    assert len(compact) < len(raw)
+
+    for bad in (
+        "https://docs.pythonlang.cn/3/whatsnew/3.13.html",
+        "https://filings.tools/sec/ibm",
+        "https://dev.form10.querx.io/filing",
+        "https://softotic.com/app",
+    ):
+        assert is_wrapper_or_meta_url(bad) is True, bad

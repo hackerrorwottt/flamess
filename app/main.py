@@ -64,8 +64,27 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 12
+AGENT_INSPECT_MAX_SLICES = 15
+AGENT_INSPECT_LARGE_DOC_MAX_SLICES = 20
 _logger = logging.getLogger("uvicorn.error")
+
+
+def _compact_agent_open_content(text: str) -> str:
+    """Compact Markdown table padding on large tables in agent-search/1 /open replies without dropping data."""
+    if len(text) < 1200:
+        return text
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            # Drop pure separator lines (| --- | --- |) in compact wire format.
+            if cells and all(set(c) <= {"-", ":"} for c in cells if c):
+                continue
+            out_lines.append("|" + "|".join(cells) + "|")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
 
 app = FastAPI(
     title="Evidence Search",
@@ -693,9 +712,12 @@ async def _resolve_request_cookie(
     return raw_cookie.strip(), None
 
 
-def _raise_agent_fetch_error(exc: HTTPException) -> None:
+def _raise_agent_fetch_error(exc: HTTPException, url: str = "") -> None:
     """Translate HTTPException from _fetch_and_extract_single into AgentSearchError."""
     detail = str(exc.detail)
+    host = (urlparse(url).hostname or "") if url else ""
+    if host and host not in detail:
+        detail = f"{detail} [{url}]"
     if exc.status_code == 404:
         raise AgentSearchError("not_found", detail, status_code=404) from exc
     if exc.status_code == 423:
@@ -880,7 +902,7 @@ def _score_find_hit(
         reasons.append("scanned archive PDF (-0.12)")
 
     is_ascii_query = query.isascii()
-    if is_ascii_query and is_non_english_localized_url(hit.url):
+    if is_ascii_query and (is_non_english_localized_url(hit.url) or host.endswith(".cn")):
         score -= 0.30
         reasons.append("non-English path (-0.30)")
 
@@ -1281,10 +1303,10 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
         agent_results = [
             {
                 "url": item.url,
-                "title": item.title[:60],
+                "title": item.title[:52],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:36],
+                "why": item.why_it_fits[:24],
             }
             for item in final_items[:limit]
         ]
@@ -1341,7 +1363,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                     "warnings": [{"code": "login_required", "detail": str(exc.detail)[:300]}],
                 }
             )
-        _raise_agent_fetch_error(exc)
+        _raise_agent_fetch_error(exc, payload.url)
 
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -1366,7 +1388,8 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                 }
             )
 
-        top_chunks = chunks[:AGENT_INSPECT_MAX_SLICES]
+        slice_cap = AGENT_INSPECT_LARGE_DOC_MAX_SLICES if len(chunks) >= 80 else AGENT_INSPECT_MAX_SLICES
+        top_chunks = chunks[:slice_cap]
         heading_counts: dict[str, int] = {}
         for chunk in top_chunks:
             h_key = chunk.heading.lstrip("# ").strip().lower()
@@ -1392,7 +1415,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                             heading_counts.get(h_low, 0) >= 5
                             or (c_kind == "table" and not heading_matches_query)
                         ),
-                        max_len=60,
+                        max_len=48,
                         kind=c_kind,
                     ),
                     "tokens": max(0, estimate_tokens(chunk.text)),
@@ -1405,11 +1428,11 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             is_replaced=doc.is_replaced,
             replaced_reason=doc.replaced_reason,
         )
-        if len(chunks) > AGENT_INSPECT_MAX_SLICES:
+        if len(chunks) > slice_cap:
             agent_warnings.append(
                 {
                     "code": "partial",
-                    "detail": f"Outline truncated from {len(chunks)} to {AGENT_INSPECT_MAX_SLICES} top slices.",
+                    "detail": f"Top {slice_cap} of {len(chunks)} slices.",
                 }
             )
         response_data: dict[str, Any] = {"outline": agent_outline, "warnings": agent_warnings}
@@ -1471,7 +1494,7 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse | JSONResponse:
     except HTTPException as exc:
         if not is_agent:
             raise
-        _raise_agent_fetch_error(exc)
+        _raise_agent_fetch_error(exc, payload.url)
 
     if is_agent and doc.is_locked:
         raise AgentSearchError("blocked", doc.lock_reason or "Page requires login.", status_code=423)
@@ -1494,7 +1517,7 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse | JSONResponse:
             is_replaced=doc.is_replaced,
             replaced_reason=doc.replaced_reason,
         )
-        content = target.text
+        content = _compact_agent_open_content(target.text)
         response_data: dict[str, Any] = {
             "slice_id": target.slice_id,
             "kind": _chunk_kind(target.text),
