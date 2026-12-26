@@ -169,6 +169,68 @@ def test_search_wikipedia_skips_software_version_release_queries() -> None:
     assert hits == []
 
 
+def test_single_doc_title_downweight_and_wiki_reference_stripping() -> None:
+    statute = TextChunk(
+        url="https://www.law.cornell.edu/case.html",
+        title="West Virginia State Board of Education v. Barnette",
+        heading="# Case",
+        text=(
+            "# Case\nWest Virginia State Board of Education public courses. "
+            "State board of education shall prescribe courses of instruction in public schools."
+        ),
+        slice_id="slice-statute",
+    )
+    holding = TextChunk(
+        url="https://www.law.cornell.edu/case.html",
+        title="West Virginia State Board of Education v. Barnette",
+        heading="# Case",
+        text=(
+            "# Case\nNo official, high or petty, can prescribe what shall be orthodox "
+            "in politics, nationalism, religion, or other matters of opinion."
+        ),
+        slice_id="slice-holding",
+    )
+    fillers = [
+        TextChunk(
+            url="https://www.law.cornell.edu/case.html",
+            title="West Virginia State Board of Education v. Barnette",
+            heading="# Case",
+            text=f"# Case\nProcedural background paragraph {i} regarding West Virginia schools.",
+            slice_id=f"slice-filler-{i}",
+        )
+        for i in range(4)
+    ]
+    ranked = sorted(
+        score_chunks(
+            "West Virginia State Board of Education v. Barnette public officials prescribe orthodox political beliefs",
+            [statute, *fillers, holding],
+        ),
+        key=lambda c: c.score,
+        reverse=True,
+    )
+    assert ranked[0].slice_id == "slice-holding"
+
+    wiki_html = (
+        "<html><body><main><table><tr><th>Year</th><th>Pop</th></tr>"
+        "<tr><td>2000<sup class='reference'><a>[55]</a></sup></td><td>281,421,906</td></tr>"
+        "</table><p>Keep [example] brackets.</p></main></body></html>"
+    )
+    doc = extract_page(wiki_html)
+    assert "[55]" not in doc.clean_text
+    assert "281,421,906" in doc.clean_text
+    assert "[example]" in doc.clean_text
+
+
+def test_extended_non_english_locales_and_eol_wrappers() -> None:
+    from app.ranker import is_non_english_localized_url, is_wrapper_or_meta_url
+
+    assert is_non_english_localized_url("https://patchletter.com/da/software/ruby") is True
+    assert is_non_english_localized_url("https://example.org/sv/docs") is True
+    assert is_wrapper_or_meta_url("https://www.versio.io/en/product-release-end-of-life-eol-google-go.html") is True
+    assert is_wrapper_or_meta_url("https://eosl.date/eol/product/sqlite") is True
+    assert is_wrapper_or_meta_url("https://go.dev/blog/go1.24") is False
+
+
 def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_all_caches()
 
@@ -228,8 +290,8 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert results[0]["url"] == "https://sqlite.org/releaselog/3_52_0.html"
                 assert results[-1]["url"] == "https://sqlite.org/releaselog/3_0_5.html"
                 for item in results:
-                    assert len(item["title"]) <= 72
-                    assert len(item["why"]) <= 48
+                    assert len(item["title"]) <= 60
+                    assert len(item["why"]) <= 36
 
                 insp = client.post(
                     "/inspect",
@@ -238,7 +300,7 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert insp.status_code == 200
                 outline = insp.json()["outline"]
                 assert len(outline) <= AGENT_INSPECT_MAX_SLICES
-                assert AGENT_INSPECT_MAX_SLICES == 15
+                assert AGENT_INSPECT_MAX_SLICES == 12
                 for sl in outline:
                     assert len(sl["title"]) <= 60
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -62,7 +63,8 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 15
+AGENT_INSPECT_MAX_SLICES = 12
+_logger = logging.getLogger("uvicorn.error")
 
 app = FastAPI(
     title="Evidence Search",
@@ -87,8 +89,20 @@ class AgentSearchError(Exception):
 
 
 @app.exception_handler(AgentSearchError)
-async def agent_search_error_handler(_request: Request, exc: AgentSearchError) -> JSONResponse:
-    """Return agent-search/1 structured error JSON without redirects."""
+async def agent_search_error_handler(request: Request, exc: AgentSearchError) -> JSONResponse:
+    """Return agent-search/1 structured error JSON without redirects, logging host-only diagnostics."""
+    host = ""
+    msg_match = re.search(r"https?://([^/\s:?#]+)", exc.message or "")
+    if msg_match:
+        host = msg_match.group(1)
+    _logger.info(
+        "agent_error path=%s status=%s code=%s host=%s reason=%s",
+        request.url.path,
+        exc.status_code,
+        exc.code,
+        host or "-",
+        (exc.message or "").split(":", 1)[0][:60],
+    )
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
@@ -1225,10 +1239,10 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
         agent_results = [
             {
                 "url": item.url,
-                "title": item.title[:72],
+                "title": item.title[:60],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:48],
+                "why": item.why_it_fits[:36],
             }
             for item in final_items[:limit]
         ]

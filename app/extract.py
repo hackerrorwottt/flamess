@@ -840,6 +840,13 @@ def extract_page(
             el_classes = el_classes.split()
         if el_id in wiki_noise_ids or any(c in wiki_noise_classes for c in el_classes):
             el.decompose()
+            continue
+        if (
+            el.name == "sup"
+            and "reference" in el_classes
+            and re.fullmatch(r"\[[^\]]{1,6}\]", el.get_text("", strip=True))
+        ):
+            el.decompose()
 
     main_container = body.find("main")
     if main_container is None:

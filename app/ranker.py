@@ -122,9 +122,15 @@ def is_prerelease_url_or_title(url: str, title: str = "") -> bool:
     """Detect preview/beta/alpha/rc prerelease announcements."""
     return bool(PRERELEASE_RE.search(url or "") or PRERELEASE_RE.search(title or ""))
 NON_ENGLISH_PATH_RE = re.compile(
-    r"^/(?:ja|zh|zh-cn|zh-tw|zh-hans|zh-hant|zh_cn|zh_tw|id|ko|de|fr|es|ru|pt|pt-br|it|nl|pl|vi|ar|uk)(?:/|$)",
+    r"^/(?:ja|zh|zh-cn|zh-tw|zh-hans|zh-hant|zh_cn|zh_tw|id|ko|de|fr|es|ru|pt|pt-br|it|nl|pl|vi|ar|uk|da|sv|fi|no|cs|tr|ro|hu|el|he)(?:/|$)",
     re.IGNORECASE,
 )
+BM25_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does",
+    "for", "from", "had", "has", "have", "how", "in", "is", "it", "its", "of",
+    "on", "or", "s", "t", "that", "the", "their", "this", "to", "v", "vs",
+    "was", "were", "what", "when", "where", "which", "who", "whom", "with",
+})
 TABULAR_QUERY_TERMS = frozenset({
     "table",
     "balance",
@@ -203,6 +209,8 @@ def is_wrapper_or_meta_url(url: str) -> bool:
         return True
     if "/.github/" in path or "/api/rest_v1/" in path or "/app/details/" in path or "/wex/" in path:
         return True
+    if "product-release-end-of-life-" in path or "/eol/product/" in path:
+        return True
     if path.endswith("_zs.html"):
         return True
     if host == "github.com" and any(seg in path for seg in ("/issues/", "/pull/", "/discussions/")):
@@ -260,6 +268,18 @@ def estimate_tokens(text: str) -> int:
 def tokenize_for_bm25(text: str) -> list[str]:
     """Lowercase alphanumeric tokenization for BM25 scoring."""
     return TOKEN_SPLIT_RE.findall(text.lower())
+
+
+def _light_stem(token: str) -> str:
+    """Tiny suffix normalizer so 'official'/'officials' and 'politics'/'political' align in BM25."""
+    if len(token) < 6 or token.isdigit():
+        return token
+    for suffix in ("ically", "ings", "ment", "tion", "ical", "ness", "ing", "ics", "ies", "ion", "ous", "ers", "ed", "es", "al", "ly"):
+        if token.endswith(suffix) and len(token) - len(suffix) >= 4:
+            return token[: -len(suffix)]
+    if token.endswith("s") and not token.endswith("ss") and len(token) >= 5:
+        return token[:-1]
+    return token
 
 
 def _split_oversized_table(heading: str, table_block: str, max_chars: int = 3200) -> list[str]:
@@ -386,30 +406,51 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
     if not chunks:
         return []
 
-    query_tokens = tokenize_for_bm25(query)
-    corpus_tokens = [tokenize_for_bm25(f"{chunk.title} {chunk.text}") for chunk in chunks]
-    if not query_tokens or not any(corpus_tokens):
+    raw_query_tokens = tokenize_for_bm25(query)
+    filtered_query_tokens = [t for t in raw_query_tokens if t not in BM25_STOPWORDS]
+    query_tokens = filtered_query_tokens or raw_query_tokens
+    raw_corpus_tokens = [tokenize_for_bm25(f"{chunk.title} {chunk.text}") for chunk in chunks]
+    if not query_tokens or not any(raw_corpus_tokens):
         return list(chunks)
 
+    corpus_tokens = [[_light_stem(t) for t in toks] for toks in raw_corpus_tokens]
+    stemmed_query = [_light_stem(t) for t in query_tokens]
+
+    # Inside a large single document, down-select away from page-title words when >= 2 discriminating terms exist.
+    single_doc = len({c.url for c in chunks}) == 1
+    doc_title_tokens = (
+        {_light_stem(t) for t in tokenize_for_bm25(chunks[0].title)}
+        if (single_doc and chunks[0].title)
+        else set()
+    )
+    discriminating_tokens = [t for t in stemmed_query if t not in doc_title_tokens]
+    if single_doc and len(chunks) >= 5 and len(discriminating_tokens) >= 2:
+        bm25_query_tokens = discriminating_tokens
+    else:
+        bm25_query_tokens = stemmed_query
+
     bm25 = BM25Okapi(corpus_tokens, b=0.25)
-    scores = [float(s) for s in bm25.get_scores(query_tokens)]
+    scores = [float(s) for s in bm25.get_scores(bm25_query_tokens)]
 
     # BM25Okapi IDF collapses when N is tiny; fall back to gently length-damped TF + unique term count.
     if max(scores, default=0.0) <= 0.0:
+        fallback_q = stemmed_query
         scores = [
-            sum(math.log1p(tokens.count(qt)) for qt in set(query_tokens) if qt in tokens)
+            sum(math.log1p(tokens.count(qt)) for qt in set(fallback_q) if qt in tokens)
             / (1.0 + 0.003 * len(tokens))
             for tokens in corpus_tokens
         ]
+        bm25_query_tokens = fallback_q
 
-    query_set = set(query_tokens)
+    query_set = set(bm25_query_tokens)
+    full_query_set = set(query_tokens)
     query_lower = " ".join(query_tokens)
-    tabular_query = bool(query_set & TABULAR_QUERY_TERMS)
-    asks_for_changes = any(w in query_set for w in ("change", "changes", "reallocat", "reallocation", "stripped", "doping"))
-    asks_for_dissent = any(w in query_set for w in ("dissent", "dissenting", "concur", "concurring", "separate"))
-    asks_for_release = any(w in query_set for w in ("release", "released", "date", "when", "notes", "announced", "version"))
+    tabular_query = bool(full_query_set & TABULAR_QUERY_TERMS)
+    asks_for_changes = any(w in full_query_set for w in ("change", "changes", "reallocat", "reallocation", "stripped", "doping"))
+    asks_for_dissent = any(w in full_query_set for w in ("dissent", "dissenting", "concur", "concurring", "separate"))
+    asks_for_release = any(w in full_query_set for w in ("release", "released", "date", "when", "notes", "announced", "version"))
     adjusted_scores: list[float] = []
-    wants_recent = any(w in query_set for w in ("newest", "latest", "recent", "lts", "2024", "2025", "2026"))
+    wants_recent = any(w in full_query_set for w in ("newest", "latest", "recent", "lts", "2024", "2025", "2026"))
     balance_sheet_markers = (
         "current assets",
         "total assets",

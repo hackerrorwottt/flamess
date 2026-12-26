@@ -1,9 +1,9 @@
 # Benchmark Progress Log
 
 ## Practice Quota & API Tracking
-- **Benchmark practice runs used:** 11 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **12 / 50**.
+- **Benchmark practice runs used:** 12 / 50 (`TEAM_NAME=CodeTitans`, `MODE=practice`, final window NOT touched). Next new run is **13 / 50**.
 - **Benchmark Gemini usage:** 0 calls on `/find`, `/inspect`, `/open` (no Gemini rate-limit impact during benchmark runs).
-- **Latest practice run (Practice #11):** `11 / 40`, `medianTokens=3136` (-24% vs Practice #8's `4138`), `2m13s`, 0 `invalid_reply`, 0 `planted_text`.
+- **Latest practice run (Practice #12, `1a8e3e3`):** `11 / 40`, **`medianTokens=2664`** (-15% vs #11's `3136`, **-36% vs #8's `4138`**), `2m22s`. HTTP: 59 `/find` 200, 149 `/inspect` 200 / 3×400 / 9×403 / 8×502, 160 `/open` 200.
 
 ## Run History
 | Run | Commit | Score | Duration | Median Tokens | Notes / Main Failure Causes |
@@ -17,7 +17,8 @@
 | Practice #7 | uncommitted | **11 / 40** (`27.5%`) | not captured | `3945` | Up 7 solved vs Practice #6 and 2 vs prior best #5; blocker results: #1 5/12, #2 0/6, #3 2/2, #4 1/1, #5 1/6, #6 0/1, #7 2/5, #9 0/2, #10 0/5. Per-task grades/reasons unavailable from public leaderboard; private run handle was redacted. |
 | Practice #8 | `38f3cae` | **11 / 40** (`27.5%`) | not captured | `4138` | Same score as #7; +7 vs #6 and +2 vs #5. Failures: `missing_fact` (21), `too_much_text` (3), `wrong_order` (3), `wrong_source` (2). See task details below. |
 | Practice #9 | cap-15 experiment, reverted | **3 / 40** (`7.5%`) | not captured | `721` | Down 8 vs #8. `invalid_reply` (33; zero reply tokens), `missing_fact` (2), `wrong_order` (2). All observed engine responses were HTTP 200; score drop does not establish that the cap caused the invalid replies. Cap rolled back to 10. |
-| Practice #11 | uncommitted checkpoint | **11 / 40** (`27.5%`) | `2m13s` | `3136` | Same score as #7/#8; **median tokens cut 24%** (`4138 -> 3136`), 0 `invalid_reply`, 0 `planted_text`. `missing_fact` (20), `too_much_text` (3: `A1-19`, `A1-21`, `A7-13`), `wrong_source` (3: `A2-14`, `H-MH-04`, `H-MH-08`), `wrong_order` (3: `A5-14`, `B6-1`, `B9-1`). |
+| Practice #11 | `f8420c2` | **11 / 40** (`27.5%`) | `2m13s` | `3136` | Same score as #7/#8; **median tokens cut 24%** (`4138 -> 3136`), 0 `invalid_reply`, 0 `planted_text`. `missing_fact` (20), `too_much_text` (3: `A1-19`, `A1-21`, `A7-13`), `wrong_source` (3: `A2-14`, `H-MH-04`, `H-MH-08`), `wrong_order` (3: `A5-14`, `B6-1`, `B9-1`). |
+| Practice #12 | `1a8e3e3` | **11 / 40** (`27.5%`) | `2m22s` | `2664` | **Median tokens cut another 15%** (`3136 -> 2664`, -36% vs #8!). **`A1-20` flipped `missing_fact -> too_much_text`!** Now **4** tasks are `too_much_text` (`A1-19` 2879t, `A1-20` 2619t, `A1-21` 3345t, `A7-13` 3499t), `missing_fact` (19), `wrong_source` (3), `wrong_order` (3). 20 failed `/inspect` calls (3×400, 9×403, 8×502). |
 
 ### Practice #6 (resumed) details
 - Score: **4 / 40**; median reply tokens `2132`; duration not captured.
@@ -48,6 +49,16 @@
 - `wrong_order` (3): `A5-14` (4428t), `B6-1` (1039t), `B9-1` (499t).
 - Blocker results: #1 5/12, #2 0/6, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 3/5, #9 0/2, #10 0/5.
 - Note: Practice #10 was run before #11 (per user count: this run is Practice #11, quota 11/50 used).
+
+### Practice #12 details
+- Score: **11 / 40**; median reply tokens **`2664`** (down from `3136`); duration `2m22s`.
+- Solved: `A1-07`, `A1-08`, `A1-11`, `A1-12`, `A1-16`, `A7-06`, `A7-08`, `A7-12`, `B3-5`, `B4-1`, `H-FV-01`.
+- `missing_fact` (19): `A1-17` (2665t), `A1-18` (818t), `A1-22` (1772t), `A1-23` (2423t), `A2-05` (1713t), `A2-08` (1809t), `A2-10` (2171t), `A2-13` (2272t), `A2-15` (2003t), `A5-07` (5250t), `A5-09` (6310t), `A5-12` (4533t), `A5-13` (5177t), `A7-11` (2867t), `B3-1` (2155t), `B9-2` (2306t), `H-MH-02` (6149t), `H-MH-07` (5899t), `H-MH-09` (5933t).
+- `too_much_text` (4): `A1-19` (2879t), `A1-20` (2619t, flipped from `missing_fact`!), `A1-21` (3345t), `A7-13` (3499t).
+- `wrong_source` (3): `A2-14` (1956t), `H-MH-04` (7516t), `H-MH-08` (5265t).
+- `wrong_order` (3): `A5-14` (4783t), `B6-1` (980t), `B9-1` (445t).
+- HTTP counts: `/find` 59×200; `/inspect` 149×200, 3×400, 9×403, 8×502; `/open` 160×200.
+- Blocker results: #1 5/12, #2 0/6, #3 1/2, #4 1/1, #5 1/6, #6 0/1, #7 3/5, #9 0/2, #10 0/5.
 
 ## Applied Fixes Before Practice #6 (70/70 pytest passed)
 1. **Strict OS Trust Store TLS (`app/search.py`, `requirements.txt`)**: Added `truststore.SSLContext` so servers omitting intermediate certs (`www.law.cornell.edu`, `sites.rowan.edu`) verify cleanly and return `200 OK` instead of `502`.
