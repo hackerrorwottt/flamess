@@ -19,6 +19,7 @@ ALLOWED_SCHEMES = {"http", "https"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
 ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+PDF_CONTENT_TYPES = ("application/pdf",)
 
 ResolverFn = Callable[[str, int | None], Awaitable[list[str]]]
 
@@ -46,6 +47,8 @@ class FetchedPage:
     final_url: str
     status_code: int
     html: str
+    content_type: str = "text/html"
+    content_bytes: bytes = b""
 
 
 @dataclass(frozen=True)
@@ -154,12 +157,19 @@ async def validate_fetch_url(
     return parsed.geturl()
 
 
-def _is_allowed_content_type(content_type: str) -> bool:
-    """Allow HTML and plain-text responses; skip binary payloads."""
+def _normalize_mime(content_type: str) -> str:
+    """Extract lowercase mime type from Content-Type header."""
+    return content_type.split(";", 1)[0].strip().lower() if content_type else ""
+
+
+def _is_allowed_content_type(content_type: str, *, allow_pdf: bool = False) -> bool:
+    """Allow HTML and plain-text responses (and PDF when allow_pdf=True)."""
     if not content_type:
         return True
-    mime = content_type.split(";", 1)[0].strip().lower()
-    return mime in ALLOWED_CONTENT_TYPES
+    mime = _normalize_mime(content_type)
+    if mime in ALLOWED_CONTENT_TYPES:
+        return True
+    return allow_pdf and mime in PDF_CONTENT_TYPES
 
 
 async def fetch_page(
@@ -170,6 +180,7 @@ async def fetch_page(
     test_injection_path: str = "/test-injection",
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
+    allow_pdf: bool = False,
 ) -> FetchedPage:
     """Fetch a single URL safely, validating redirects and scoping cookies to the initial host."""
     current_url = await validate_fetch_url(
@@ -216,14 +227,18 @@ async def fetch_page(
 
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
-        if not _is_allowed_content_type(content_type):
+        if not _is_allowed_content_type(content_type, allow_pdf=allow_pdf):
             raise ValueError(f"Unsupported content-type: {content_type}")
 
+        mime = _normalize_mime(content_type) or "text/html"
+        is_pdf = mime in PDF_CONTENT_TYPES
         return FetchedPage(
             url=url,
             final_url=current_url,
             status_code=response.status_code,
-            html=response.text,
+            html="" if is_pdf else response.text,
+            content_type=mime,
+            content_bytes=response.content if is_pdf else b"",
         )
 
     raise httpx.TooManyRedirects(f"Exceeded {MAX_REDIRECTS} redirects")
@@ -237,6 +252,7 @@ async def fetch_pages_parallel(
     client: httpx.AsyncClient | None = None,
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
+    allow_pdf: bool = False,
 ) -> tuple[list[FetchedPage], list[SkippedURL]]:
     """Fetch candidate URLs in parallel, skipping blocked, unsafe, or timed-out pages."""
     cfg = settings or load_settings()
@@ -250,6 +266,7 @@ async def fetch_pages_parallel(
                 test_injection_path=cfg.test_injection_path,
                 resolver=resolver,
                 cookie_header=cookie_header if len(urls) == 1 else "",
+                allow_pdf=allow_pdf,
             )
             for url in urls
         ]
@@ -383,6 +400,7 @@ async def search_and_fetch(
             allow_test_injection=False,
             client=active_client,
             resolver=resolver,
+            allow_pdf=True,
         )
         return SearchFetchResult(hits=hits, pages=pages, skipped=skipped)
 

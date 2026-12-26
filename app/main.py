@@ -13,7 +13,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, load_settings
-from app.extract import ExtractedDocument, detect_injection_warnings, extract_page
+from app.extract import ExtractedDocument, detect_injection_warnings, extract_fetched_page, extract_page
 from app.llm import RateLimitError, answer_from_chunks, verify_claim
 from app.ranker import (
     PageInput,
@@ -137,11 +137,11 @@ class InspectRequest(BaseModel):
 
 
 class OutlineSlice(BaseModel):
-    """Single heading/table slice summary in POST /inspect."""
+    """Single heading/table/chart slice summary in POST /inspect."""
 
     slice_id: str
     heading: str
-    kind: Literal["section", "table"]
+    kind: Literal["section", "table", "chart"]
     token_count: int
     relevance_score: float
 
@@ -167,12 +167,12 @@ class OpenRequest(BaseModel):
 
 
 class OpenResponse(BaseModel):
-    """Single requested section or table returned by POST /open."""
+    """Single requested section, table, or chart returned by POST /open."""
 
     url: str
     slice_id: str
     heading: str
-    kind: Literal["section", "table"]
+    kind: Literal["section", "table", "chart"]
     content: str
     warnings: list[str]
     tokens_before: int
@@ -281,7 +281,7 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     page_inputs: list[PageInput] = []
     tokens_before = 0
     for page in fetch_result.pages:
-        doc = extract_page(page.html)
+        doc = extract_fetched_page(page)
         warnings.extend(doc.warnings)
         tokens_before += estimate_tokens(doc.clean_text)
         if doc.is_locked:
@@ -348,8 +348,10 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     )
 
 
-def _chunk_kind(text: str) -> Literal["section", "table"]:
-    """Classify a chunk as table when pipe-delimited rows are present."""
+def _chunk_kind(text: str) -> Literal["section", "table", "chart"]:
+    """Classify a chunk as table, chart, or section."""
+    if "[Chart]" in text:
+        return "chart"
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("|") and stripped.endswith("|"):
@@ -372,6 +374,7 @@ async def _fetch_and_extract_single(
         allow_test_injection=allow_test_injection,
         client=client,
         cookie_header=cookie_header,
+        allow_pdf=True,
     )
     if not pages:
         reason = skipped[0].reason if skipped else "Failed to fetch URL"
@@ -384,7 +387,7 @@ async def _fetch_and_extract_single(
         raise HTTPException(status_code=status_code, detail=reason)
 
     page = pages[0]
-    return page.final_url, extract_page(page.html)
+    return page.final_url, extract_fetched_page(page)
 
 
 def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tuple[float, FindResultItem]:

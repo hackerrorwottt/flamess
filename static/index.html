@@ -342,6 +342,19 @@
       <div id="verify-error" class="error-banner" role="alert"></div>
     </section>
 
+    <section class="card">
+      <h2 class="section-title">Inspect Outline &amp; Open Table / Chart / Section Slice</h2>
+      <form id="inspect-form" class="row">
+        <input id="inspect-url" type="url" placeholder="Public HTML or PDF URL" required />
+        <input id="inspect-query" type="text" placeholder="Optional query (e.g., DNS label length)" />
+        <button id="inspect-btn" type="submit" class="secondary">Inspect Page</button>
+      </form>
+      <div id="inspect-status" class="status-line"></div>
+      <div id="inspect-error" class="error-banner" role="alert"></div>
+      <div id="inspect-outline" style="margin-top: 12px;"></div>
+      <pre id="inspect-opened" class="plain-box passage-box" style="display: none; margin-top: 12px;"></pre>
+    </section>
+
     <section id="result-card" class="card result-grid" aria-live="polite">
       <div class="result-header">
         <h2 class="section-title" style="margin: 0;">Result</h2>
@@ -607,6 +620,58 @@
       verifyClaimInput.value = claim;
       verifyUrlInput.value = url;
       callApi("verify", "/verify", { claim, url, cookie });
+    });
+
+    document.getElementById("inspect-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const url = document.getElementById("inspect-url").value.trim();
+      const query = document.getElementById("inspect-query").value.trim();
+      if (!url) return;
+      const outlineEl = document.getElementById("inspect-outline");
+      const openedEl = document.getElementById("inspect-opened");
+      openedEl.style.display = "none";
+      openedEl.textContent = "";
+      setLoading("inspect", true, "Inspecting page outline...");
+      try {
+        const resp = await fetch("/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, query }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
+        outlineEl.textContent = "";
+        for (const slice of (data.outline || []).slice(0, 8)) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "secondary";
+          btn.style.margin = "4px 6px 4px 0";
+          btn.textContent = slice.slice_id + " [" + slice.kind + "] " + slice.heading + " (" + slice.token_count + " tok)";
+          btn.addEventListener("click", async () => {
+            setLoading("inspect", true, "Opening " + slice.slice_id + "...");
+            try {
+              const r2 = await fetch("/open", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url, slice_id: slice.slice_id }),
+              });
+              const d2 = await r2.json();
+              if (!r2.ok) throw new Error(d2.detail || "HTTP " + r2.status);
+              openedEl.textContent = d2.content;
+              openedEl.style.display = "block";
+              setLoading("inspect", false, "Opened " + d2.slice_id + " (" + d2.tokens_after + " / " + d2.tokens_before + " tokens).");
+            } catch (err2) {
+              setLoading("inspect", false, "");
+              showError("inspect", "Open failed: " + (err2 && err2.message ? err2.message : String(err2)));
+            }
+          });
+          outlineEl.appendChild(btn);
+        }
+        setLoading("inspect", false, "Found " + (data.outline || []).length + " slices (" + data.tokens_before + " tokens full page).");
+      } catch (err) {
+        setLoading("inspect", false, "");
+        showError("inspect", "Inspect failed: " + (err && err.message ? err.message : String(err)));
+      }
     });
   </script>
 </body>

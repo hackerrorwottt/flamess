@@ -7,10 +7,11 @@ import math
 import re
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+import pymupdf as fitz
 
-STRIP_TAGS = {"script", "style", "noscript", "template", "svg", "iframe", "object", "embed"}
+STRIP_TAGS = {"script", "style", "noscript", "template", "iframe", "object", "embed"}
 HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
-BLOCK_TAGS = {"p", "div", "section", "article", "li", "blockquote", "pre", "dt", "dd"}
+BLOCK_TAGS = {"p", "div", "section", "article", "li", "blockquote", "pre", "dt", "dd", "figure", "figcaption"}
 
 NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "white": (255, 255, 255),
@@ -281,17 +282,82 @@ def _strip_hidden_and_collect_warnings(
 
 
 def _render_table(table: Tag) -> str:
-    """Render an HTML table into pipe-delimited Markdown-like rows."""
-    rows: list[str] = []
+    """Render an HTML table into pipe-delimited Markdown rows preserving colspan and headers."""
+    lines: list[str] = []
+    caption = table.find("caption")
+    if caption:
+        cap_text = " ".join(caption.get_text(" ", strip=True).split())
+        if cap_text:
+            lines.append(f"Table: {cap_text}")
+
+    table_rows: list[tuple[list[str], bool]] = []
     for tr in table.find_all("tr"):
-        cells = [" ".join(cell.get_text(" ", strip=True).split()) for cell in tr.find_all(["th", "td"])]
-        if any(cells):
-            rows.append("| " + " | ".join(cells) + " |")
-    return "\n".join(rows)
+        row_cells: list[str] = []
+        has_th = False
+        for cell in tr.find_all(["th", "td"]):
+            if cell.name == "th":
+                has_th = True
+            text = " ".join(cell.get_text(" ", strip=True).split())
+            try:
+                span = max(1, min(20, int(cell.get("colspan", 1))))
+            except (TypeError, ValueError):
+                span = 1
+            row_cells.append(text)
+            for _ in range(span - 1):
+                row_cells.append("")
+        if any(row_cells):
+            table_rows.append((row_cells, has_th))
+
+    if not table_rows:
+        return "\n".join(lines)
+
+    max_cols = max(len(r[0]) for r in table_rows)
+    for idx, (cells, has_th) in enumerate(table_rows):
+        padded = cells + [""] * (max_cols - len(cells))
+        lines.append("| " + " | ".join(padded) + " |")
+        if idx == 0 and has_th:
+            lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+
+    return "\n".join(lines)
+
+
+def _render_svg_chart(svg: Tag) -> str:
+    """Extract structured labels and numeric values from data-bearing SVG charts."""
+    title_tag = svg.find("title")
+    desc_tag = svg.find("desc")
+    title_text = " ".join(title_tag.get_text(" ", strip=True).split()) if title_tag else ""
+    desc_text = " ".join(desc_tag.get_text(" ", strip=True).split()) if desc_tag else ""
+
+    text_items: list[str] = []
+    for node in svg.find_all("text"):
+        val = " ".join(node.get_text(" ", strip=True).split())
+        if val:
+            text_items.append(val)
+
+    has_numbers = any(re.search(r"\d", item) for item in text_items)
+    if len(text_items) < 2 or not has_numbers:
+        return ""
+
+    header = f"[Chart] {title_text}" if title_text else "[Chart]"
+    if desc_text:
+        header = f"{header} ({desc_text})"
+    return f"{header}: " + " | ".join(text_items)
+
+
+def _render_canvas_chart(canvas: Tag) -> str:
+    """Extract aria-label or data-* chart metadata from a canvas element."""
+    parts: list[str] = []
+    for attr in ("aria-label", "data-title", "data-labels", "data-values"):
+        val = canvas.get(attr)
+        if isinstance(val, str) and val.strip():
+            parts.append(f"{attr}={val.strip()}")
+    if not parts:
+        return ""
+    return "[Chart] " + "; ".join(parts)
 
 
 def _render_clean_blocks(root: Tag) -> str:
-    """Render cleaned HTML preserving headings, tables, and normal text."""
+    """Render cleaned HTML preserving headings, tables, charts, and normal text."""
     lines: list[str] = []
 
     def _render(node: Tag) -> None:
@@ -314,9 +380,19 @@ def _render_clean_blocks(root: Tag) -> str:
                 if table_text:
                     lines.append(table_text)
                 continue
+            if child.name == "svg":
+                chart_text = _render_svg_chart(child)
+                if chart_text:
+                    lines.append(chart_text)
+                continue
+            if child.name == "canvas":
+                canvas_text = _render_canvas_chart(child)
+                if canvas_text:
+                    lines.append(canvas_text)
+                continue
             if child.name in BLOCK_TAGS:
-                # Recurse when block contains structural children (headings, tables, nested blocks).
-                if child.find(list(HEADING_LEVELS) + ["table"] + list(BLOCK_TAGS)):
+                # Recurse when block contains structural children (headings, tables, charts, nested blocks).
+                if child.find(list(HEADING_LEVELS) + ["table", "svg", "canvas"] + list(BLOCK_TAGS)):
                     _render(child)
                 else:
                     text = " ".join(child.get_text(" ", strip=True).split())
@@ -379,3 +455,108 @@ def extract_page(html: str) -> ExtractedDocument:
         is_locked=is_locked,
         lock_reason=lock_reason,
     )
+
+
+def _order_pdf_blocks_by_column(blocks: list[tuple], page_width: float) -> list[str]:
+    """Order PDF text blocks cleanly across single- and multi-column layouts."""
+    text_blocks = [b for b in blocks if len(b) >= 7 and b[6] == 0 and str(b[4]).strip()]
+    if not text_blocks:
+        return []
+
+    midpoint = page_width / 2.0
+    # Spanning blocks (titles/abstracts) cross well over the midpoint and stay above/below columns.
+    top_spanning: list[tuple] = []
+    left_col: list[tuple] = []
+    right_col: list[tuple] = []
+    bottom_spanning: list[tuple] = []
+
+    narrow_blocks = [b for b in text_blocks if (b[2] - b[0]) < page_width * 0.58]
+    has_two_columns = (
+        any(b[2] <= midpoint + 25 for b in narrow_blocks)
+        and any(b[0] >= midpoint - 25 for b in narrow_blocks)
+    )
+
+    if not has_two_columns:
+        text_blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+        return [" ".join(str(b[4]).split()) for b in text_blocks]
+
+    first_col_y = min((b[1] for b in narrow_blocks), default=float("inf"))
+    last_col_y = max((b[3] for b in narrow_blocks), default=0.0)
+
+    for b in text_blocks:
+        width = b[2] - b[0]
+        x_center = (b[0] + b[2]) / 2.0
+        if width >= page_width * 0.58:
+            if b[1] <= first_col_y + 10:
+                top_spanning.append(b)
+            elif b[1] >= last_col_y - 10:
+                bottom_spanning.append(b)
+            elif x_center < midpoint:
+                left_col.append(b)
+            else:
+                right_col.append(b)
+        elif x_center < midpoint:
+            left_col.append(b)
+        else:
+            right_col.append(b)
+
+    ordered: list[tuple] = []
+    for bucket in (top_spanning, left_col, right_col, bottom_spanning):
+        bucket.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+        ordered.extend(bucket)
+
+    return [" ".join(str(b[4]).split()) for b in ordered]
+
+
+def extract_pdf(pdf_bytes: bytes) -> ExtractedDocument:
+    """Extract column-ordered text and tables from a PDF document."""
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as exc:
+        raise ValueError(f"Failed to parse PDF: {exc}") from exc
+
+    title = str((doc.metadata or {}).get("title") or "").strip()
+    sections: list[str] = []
+    try:
+        for page_num, page in enumerate(doc, start=1):
+            sections.append(f"## Page {page_num}")
+            blocks = page.get_text("blocks")
+            sections.extend(_order_pdf_blocks_by_column(blocks, page.rect.width))
+
+            try:
+                tables = page.find_tables()
+                for tbl in getattr(tables, "tables", []):
+                    rows = tbl.extract() or []
+                    clean_rows = [
+                        [" ".join(str(cell or "").split()) for cell in row]
+                        for row in rows
+                        if any(str(cell or "").strip() for cell in row)
+                    ]
+                    if clean_rows:
+                        max_cols = max(len(r) for r in clean_rows)
+                        for idx, row in enumerate(clean_rows):
+                            padded = row + [""] * (max_cols - len(row))
+                            sections.append("| " + " | ".join(padded) + " |")
+                            if idx == 0:
+                                sections.append("| " + " | ".join(["---"] * max_cols) + " |")
+            except Exception:
+                # Table detection is best-effort; column text blocks still preserve PDF text.
+                pass
+    finally:
+        doc.close()
+
+    clean_text = "\n\n".join(s for s in sections if s.strip())
+    warnings = detect_injection_warnings(clean_text, "PDF content")
+    return ExtractedDocument(
+        title=title,
+        clean_text=clean_text,
+        warnings=list(dict.fromkeys(warnings)),
+        hidden_removed_count=0,
+    )
+
+
+def extract_fetched_page(page) -> ExtractedDocument:
+    """Extract clean text from either an HTML page or a PDF payload."""
+    if getattr(page, "content_type", "text/html") == "application/pdf":
+        return extract_pdf(page.content_bytes)
+    return extract_page(page.html)
