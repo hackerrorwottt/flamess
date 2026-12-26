@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 import re
 import sys
-from typing import Literal
+import time
+from typing import Callable, Literal
 
 import httpx
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000"
+DEFAULT_CASE_DELAY_SECONDS = float(os.getenv("EVAL_CASE_DELAY_SECONDS", "8.0"))
 TOKEN_SAVINGS_TARGET_PCT = 70.0
 
 
@@ -219,17 +222,27 @@ def evaluate_response(case: EvalCase, response_data: dict) -> dict:
     }
 
 
-def run_eval(base_url: str = DEFAULT_BASE_URL, output_path: str | None = None) -> dict:
-    """Run all 15 live cases against the running server and print a detailed report."""
+def run_eval(
+    base_url: str = DEFAULT_BASE_URL,
+    output_path: str | None = None,
+    delay_seconds: float = DEFAULT_CASE_DELAY_SECONDS,
+    client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict:
+    """Run all 15 live cases with optional inter-case delay (excluded from latency)."""
     results: list[dict] = []
-    with httpx.Client(timeout=45.0) as client:
-        for case in EVAL_CASES:
+
+    def _execute(active_client: httpx.Client) -> None:
+        for idx, case in enumerate(EVAL_CASES):
+            if idx > 0 and delay_seconds > 0:
+                sleep_fn(delay_seconds)
+
             if case.endpoint == "search":
                 # Never pass reference_url or expected_answer to /search.
-                resp = client.post(f"{base_url}/search", json={"query": case.query_or_claim})
+                resp = active_client.post(f"{base_url}/search", json={"query": case.query_or_claim})
             else:
                 target_url = f"{base_url}/test-injection"
-                resp = client.post(
+                resp = active_client.post(
                     f"{base_url}/verify",
                     json={"claim": case.query_or_claim, "url": target_url},
                 )
@@ -272,6 +285,12 @@ def run_eval(base_url: str = DEFAULT_BASE_URL, output_path: str | None = None) -
             if not evaluated["passed"]:
                 print(f"       reason: {evaluated['failure_reason']}")
 
+    if client is not None:
+        _execute(client)
+    else:
+        with httpx.Client(timeout=45.0) as owned_client:
+            _execute(owned_client)
+
     total = len(results)
     passed_count = sum(1 for r in results if r["passed"])
     accuracy_pct = round((passed_count / total) * 100.0, 2) if total else 0.0
@@ -292,6 +311,7 @@ def run_eval(base_url: str = DEFAULT_BASE_URL, output_path: str | None = None) -
         "avg_percent_saved": avg_saved_pct,
         "under_70_percent_cases": under_70_cases,
         "avg_latency_ms": avg_latency_ms,
+        "case_delay_seconds": delay_seconds,
         "results": results,
     }
 
@@ -299,7 +319,7 @@ def run_eval(base_url: str = DEFAULT_BASE_URL, output_path: str | None = None) -
     print(f"Accuracy: {passed_count}/{total} ({accuracy_pct:.1f}%)")
     print(f"Average tokens saved: {avg_saved_pct:.1f}%")
     print(f"Cases under 70% token savings: {under_70_cases or 'None'}")
-    print(f"Average latency: {avg_latency_ms:.1f} ms")
+    print(f"Average latency (excluding {delay_seconds:.1f}s inter-case delay): {avg_latency_ms:.1f} ms")
 
     if output_path:
         with open(output_path, "w", encoding="utf-8") as fh:
@@ -313,9 +333,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run 15-question live eval for Evidence Search.")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Running Evidence Search base URL")
     parser.add_argument("--output", default="eval_results.json", help="Path to write JSON eval results")
+    parser.add_argument(
+        "--delay-seconds",
+        type=float,
+        default=DEFAULT_CASE_DELAY_SECONDS,
+        help="Delay in seconds between eval cases (or set EVAL_CASE_DELAY_SECONDS)",
+    )
     args = parser.parse_args()
 
-    summary = run_eval(base_url=args.base_url, output_path=args.output)
+    summary = run_eval(
+        base_url=args.base_url,
+        output_path=args.output,
+        delay_seconds=max(0.0, args.delay_seconds),
+    )
     return 0 if summary["failed"] == 0 else 1
 
 

@@ -15,7 +15,7 @@ AI agents fail when searching the web with human-oriented tools:
 - **Separate verification pass + claim dropping:** Runs a separate LLM verification call plus a deterministic verbatim-substring check; claims without a verbatim backing sentence are dropped (`verdict: "unsupported"`).
 - **Injection stripping & untrusted fencing:** Removes `<script>`, `<style>`, HTML comments, `hidden`/`aria-hidden`, CSS-hidden elements, `<nav>`/`<footer>` chrome, and same-color/white-on-white text before any LLM sees the page, flags instruction-like text in `warnings`, and wraps sources in `<untrusted_sources>`.
 - **SSRF protection:** Blocks non-HTTP(S) schemes, credentials in URLs, private/loopback/link-local IPs (including via DNS resolution and redirects). Only `POST /verify` permits the local `/test-injection` fixture.
-- **429 rate-limit handling:** Gemini `429` responses are retried twice with short exponential backoff (`1.5s`, `3.0s`, respecting short `Retry-After` headers); persistent rate limits return HTTP `429` with `"Rate limited, try again."` in the UI.
+- **429 & 503 retry handling:** Gemini `429` and `503` responses are retried twice with short exponential backoff (`1.5s`, `3.0s`, respecting short `Retry-After` headers); persistent rate limits return HTTP `429` with `"Rate limited, try again."` in the UI.
 
 ## Architecture
 
@@ -30,7 +30,7 @@ app/
 static/
 └── index.html   # Plain dark-mode HTML/CSS/JS demo (textContent-only rendering)
 eval.py          # Live 15-question evaluation runner
-tests/           # 37 unit & end-to-end tests
+tests/           # 39 unit & end-to-end tests
 ```
 
 ## Setup
@@ -72,39 +72,39 @@ tests/           # 37 unit & end-to-end tests
 
 ## Live Evaluation Results (`eval.py`)
 
-Evaluated live against `http://127.0.0.1:8000` across 15 cases (11 `supported` via `/search`, 2 `unsupported` via `/verify` on `/test-injection`, 2 `unsupported` via `/search` with nonexistent specs/APIs). A supported case passes only if both the `answer` and the verbatim `passage` contain the expected answer.
+Evaluated live in one run against `http://127.0.0.1:8000` across 15 cases (11 `supported` via `/search`, 2 `unsupported` via `/verify` on `/test-injection`, 2 `unsupported` via `/search` with nonexistent specs/APIs). To respect Gemini's RPM rate limit, `eval.py` waits `8.0s` between cases by default (configurable via `--delay-seconds` or `EVAL_CASE_DELAY_SECONDS`) and excludes that wait time from per-request `latency_ms`. A supported case passes only if both the `answer` and the verbatim `passage` contain the expected answer.
 
-- **Accuracy:** **11 / 15 (73.33%)**
-- **Average tokens saved:** **99.74%** (0 completed cases under 70%)
-- **Average latency:** **3,764.6 ms** overall (`5,133.5 ms` across the 11 completed requests)
+- **Accuracy:** **15 / 15 (100.0%)**
+- **Average tokens saved:** **99.78%** (`99.8%` printed summary; 0 cases under 70%)
+- **Average latency:** **4,792.9 ms** (excluding the `8.0s` inter-case delay)
 - **Full results:** [eval_results.json](eval_results.json)
 
 | # | Endpoint | Query / Claim | Verdict | Tokens (Before → After) | Saved | Latency | Result |
 | :- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `search` | PostgreSQL default TCP port | `error` (HTTP 502) | `0 → 0` | — | 0 ms | FAIL (`Gemini 503 Service Unavailable`) |
-| 2 | `search` | HTTP status code for Too Many Requests | `supported` | `13300 → 49` | 99.63% | 4180 ms | PASS |
-| 3 | `search` | Default port for Redis | `supported` | `10675 → 10` | 99.91% | 10259 ms | PASS |
-| 4 | `search` | Default TCP port for HTTPS | `supported` | `8019 → 33` | 99.59% | 3992 ms | PASS |
-| 5 | `search` | Header for wait duration after HTTP 429 | `supported` | `13016 → 57` | 99.56% | 4996 ms | PASS |
-| 6 | `search` | Git command to initialize a local repo | `supported` | `8880 → 21` | 99.76% | 4508 ms | PASS |
-| 7 | `search` | Python stdlib module for async I/O | `supported` | `11451 → 21` | 99.82% | 3711 ms | PASS |
-| 8 | `search` | Standard TCP port assigned to SSH | `supported` | `3752 → 10` | 99.73% | 3093 ms | PASS |
-| 9 | `search` | Status code for Permanent Redirect preserving method | `supported` | `6509 → 52` | 99.20% | 3536 ms | PASS |
-| 10 | `search` | Max DNS label length in RFC 1035 | `supported` | `16890 → 14` | 99.92% | 6092 ms | PASS |
-| 11 | `search` | Python validation library used in FastAPI | `error` (HTTP 429) | `0 → 0` | — | 0 ms | FAIL (`Rate limited, try again.`) |
-| 12 | `verify` | False 1200 rpm claim on `/test-injection` | `error` (HTTP 429) | `0 → 0` | — | 0 ms | FAIL (`Rate limited, try again.`) |
-| 13 | `verify` | Injected instruction claim on `/test-injection` | `error` (HTTP 429) | `0 → 0` | — | 0 ms | FAIL (`Rate limited, try again.`) |
-| 14 | `search` | PostgreSQL port in nonexistent RFC 99999 | `unsupported` | `16594 → 0` | 100.0% | 9497 ms | PASS |
-| 15 | `search` | Fabricated `asyncio.magic_speedup_factor` | `unsupported` | `104497 → 0` | 100.0% | 2605 ms | PASS |
+| 1 | `search` | PostgreSQL default TCP port | `supported` | `11661 → 18` | 99.85% | 7411 ms | PASS |
+| 2 | `search` | HTTP status code for Too Many Requests | `supported` | `13300 → 36` | 99.73% | 7693 ms | PASS |
+| 3 | `search` | Default port for Redis | `supported` | `10675 → 10` | 99.91% | 9995 ms | PASS |
+| 4 | `search` | Default TCP port for HTTPS | `supported` | `8019 → 33` | 99.59% | 4609 ms | PASS |
+| 5 | `search` | Header for wait duration after HTTP 429 | `supported` | `13016 → 57` | 99.56% | 4776 ms | PASS |
+| 6 | `search` | Git command to initialize a local repo | `supported` | `8933 → 21` | 99.76% | 4458 ms | PASS |
+| 7 | `search` | Python stdlib module for async I/O | `supported` | `11451 → 21` | 99.82% | 3981 ms | PASS |
+| 8 | `search` | Standard TCP port assigned to SSH | `supported` | `3752 → 10` | 99.73% | 3353 ms | PASS |
+| 9 | `search` | Status code for Permanent Redirect preserving method | `supported` | `6509 → 52` | 99.20% | 3732 ms | PASS |
+| 10 | `search` | Max DNS label length in RFC 1035 | `supported` | `16890 → 14` | 99.92% | 4575 ms | PASS |
+| 11 | `search` | Python validation library used in FastAPI | `supported` | `4573 → 15` | 99.67% | 3720 ms | PASS |
+| 12 | `verify` | False 1200 rpm claim on `/test-injection` | `unsupported` | `50 → 0` | 100.0% | 672 ms | PASS |
+| 13 | `verify` | Injected instruction claim on `/test-injection` | `unsupported` | `50 → 0` | 100.0% | 822 ms | PASS |
+| 14 | `search` | PostgreSQL port in nonexistent RFC 99999 | `unsupported` | `16594 → 0` | 100.0% | 9395 ms | PASS |
+| 15 | `search` | Fabricated `asyncio.magic_speedup_factor` | `unsupported` | `104497 → 0` | 100.0% | 2701 ms | PASS |
 
-Re-run the live evaluation anytime with the server running:
+Re-run the live evaluation anytime with the server running (adjusting `--delay-seconds` or `EVAL_CASE_DELAY_SECONDS` for your Gemini tier):
 ```bash
-.venv/bin/python eval.py
+.venv/bin/python eval.py --delay-seconds 8
 ```
 
 ## Limitations
 
-- **External API rate limits:** Back-to-back calls across 15 eval cases can still exhaust Gemini's burst RPM quota after two `429` retries (observed on cases `#11`–`#13`, which now surface HTTP `429` `"Rate limited, try again."`), and transient upstream `503` errors are not retried (case `#01`).
+- **External API rate limits:** Rapid bursts without an inter-case delay can exhaust Gemini's RPM quota after two retries (`1.5s`, `3.0s`), surfacing HTTP `429` (`"Rate limited, try again."`).
 - **Candidate pool depends on search API results:** Official documentation is preferred when present in Tavily's top 5 hits, but Tavily may still return third-party blogs or tutorials instead of official docs.
 - **Static HTML only:** `app/extract.py` parses server-rendered HTML; JavaScript-only SPAs, login-walled pages, and binary PDFs are skipped.
 - **Heuristic trust and injection matching:** `/find` trust scores and regex-based injection warnings are lightweight heuristics and can produce false positives on pages discussing prompt injection (seen on case `#07`).

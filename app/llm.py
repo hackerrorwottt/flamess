@@ -14,6 +14,7 @@ from app.config import Settings, load_settings
 from app.ranker import TextChunk, is_official_docs_url, sentence_exists_in_chunks
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+RETRYABLE_STATUS_CODES = {429, 503}
 RETRY_DELAYS_SECONDS = (1.5, 3.0)
 Verdict = Literal["supported", "partly supported", "unsupported"]
 
@@ -105,12 +106,14 @@ async def _call_gemini_json(
     async def _post(active_client: httpx.AsyncClient) -> dict:
         for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
             response = await active_client.post(endpoint, json=payload, headers=headers)
-            if response.status_code == 429:
+            if response.status_code in RETRYABLE_STATUS_CODES:
                 if attempt < len(RETRY_DELAYS_SECONDS):
                     delay = _retry_delay(response, RETRY_DELAYS_SECONDS[attempt])
                     await asyncio.sleep(delay)
                     continue
-                raise RateLimitError("Rate limited, try again.")
+                if response.status_code == 429:
+                    raise RateLimitError("Rate limited, try again.")
+                response.raise_for_status()
 
             response.raise_for_status()
             data = response.json()

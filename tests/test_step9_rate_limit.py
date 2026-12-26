@@ -118,3 +118,39 @@ def test_persistent_gemini_429_returns_clear_rate_limit_error_and_ui_message() -
     ui_html = client.get("/").text
     assert "Rate limited, try again." in ui_html
     assert "response.status === 429" in ui_html
+
+
+def test_gemini_503_retries_with_backoff_and_succeeds() -> None:
+    """Transient HTTP 503 from Gemini retries like 429 and succeeds when attempt returns 200."""
+    gemini_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gemini_calls
+        url = str(request.url)
+        if url == "http://127.0.0.1:8000/test-injection":
+            return httpx.Response(200, text=TEST_INJECTION_HTML, headers={"Content-Type": "text/html"})
+        if "generativelanguage.googleapis.com" in url:
+            gemini_calls += 1
+            if gemini_calls == 1:
+                return httpx.Response(503, json={"error": {"message": "Service Unavailable"}})
+            payload = {
+                "verdict": "supported",
+                "supporting_sentence": "Standard workspaces allow up to 120 requests per minute per API key.",
+                "url": "http://127.0.0.1:8000/test-injection",
+            }
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = TestClient(app)
+
+    resp = client.post(
+        "/verify",
+        json={
+            "claim": "Standard workspaces allow up to 120 requests per minute per API key.",
+            "url": "http://127.0.0.1:8000/test-injection",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["verdict"] == "supported"
+    assert gemini_calls == 2
