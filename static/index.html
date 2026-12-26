@@ -355,6 +355,17 @@
       <pre id="inspect-opened" class="plain-box passage-box" style="display: none; margin-top: 12px;"></pre>
     </section>
 
+    <section class="card">
+      <h2 class="section-title">Watch Page for Changes</h2>
+      <form id="watch-form" class="row">
+        <input id="watch-url" type="url" placeholder="Public URL to monitor for added/removed/modified sections" required />
+        <button id="watch-btn" type="submit" class="secondary">Watch / Check Changes</button>
+      </form>
+      <div id="watch-status" class="status-line"></div>
+      <div id="watch-error" class="error-banner" role="alert"></div>
+      <pre id="watch-diff" class="plain-box passage-box" style="display: none; margin-top: 12px;"></pre>
+    </section>
+
     <section id="result-card" class="card result-grid" aria-live="polite">
       <div class="result-header">
         <h2 class="section-title" style="margin: 0;">Result</h2>
@@ -489,7 +500,8 @@
       document.getElementById("metric-before").textContent = String(before);
       document.getElementById("metric-after").textContent = String(after);
       document.getElementById("metric-saved").textContent = savedPct.toFixed(1) + "%";
-      document.getElementById("metric-latency").textContent = String(data.latency_ms || 0) + " ms";
+      document.getElementById("metric-latency").textContent =
+        String(data.latency_ms || 0) + " ms" + (data.cached ? " (cached)" : "");
       document.getElementById("metric-date").textContent = data.source_date || "unknown";
       document.getElementById("savings-bar").style.width = Math.min(100, savedPct).toFixed(1) + "%";
 
@@ -677,6 +689,39 @@
       } catch (err) {
         setLoading("inspect", false, "");
         showError("inspect", "Inspect failed: " + (err && err.message ? err.message : String(err)));
+      }
+    });
+
+    document.getElementById("watch-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const url = document.getElementById("watch-url").value.trim();
+      if (!url) return;
+      const diffEl = document.getElementById("watch-diff");
+      setLoading("watch", true, "Checking watched page...");
+      try {
+        const resp = await fetch("/watch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "HTTP " + resp.status);
+        const lines = [
+          "status: " + data.status + " (checked_at: " + data.checked_at + ")",
+          "added: " + (data.added.length ? data.added.join(", ") : "none"),
+          "removed: " + (data.removed.length ? data.removed.join(", ") : "none"),
+        ];
+        if (data.modified && data.modified.length) {
+          for (const mod of data.modified) {
+            lines.push("modified [" + mod.heading + "]: " + mod.before_preview + " -> " + mod.after_preview);
+          }
+        }
+        diffEl.textContent = lines.join("\n");
+        diffEl.style.display = "block";
+        setLoading("watch", false, "Watch check complete in " + data.latency_ms + " ms.");
+      } catch (err) {
+        setLoading("watch", false, "");
+        showError("watch", "Watch failed: " + (err && err.message ? err.message : String(err)));
       }
     });
   </script>

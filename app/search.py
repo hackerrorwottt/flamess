@@ -11,6 +11,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from app.cache import cookie_cache_key, page_cache
 from app.config import Settings, load_settings
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
@@ -50,6 +51,7 @@ class FetchedPage:
     content_type: str = "text/html"
     content_bytes: bytes = b""
     last_modified: str | None = None
+    from_cache: bool = False
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,7 @@ async def fetch_page(
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
     allow_pdf: bool = False,
+    use_cache: bool = True,
 ) -> FetchedPage:
     """Fetch a single URL safely, validating redirects and scoping cookies to the initial host."""
     current_url = await validate_fetch_url(
@@ -190,6 +193,21 @@ async def fetch_page(
         test_injection_path=test_injection_path,
         resolver=resolver,
     )
+    cache_key = f"{current_url}|{int(allow_pdf)}|{cookie_cache_key(cookie_header)}"
+    if use_cache:
+        cached_page = page_cache.get(cache_key)
+        if isinstance(cached_page, FetchedPage):
+            return FetchedPage(
+                url=cached_page.url,
+                final_url=cached_page.final_url,
+                status_code=cached_page.status_code,
+                html=cached_page.html,
+                content_type=cached_page.content_type,
+                content_bytes=cached_page.content_bytes,
+                last_modified=cached_page.last_modified,
+                from_cache=True,
+            )
+
     initial_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
     scoped_cookie = cookie_header.strip()
 
@@ -233,7 +251,7 @@ async def fetch_page(
 
         mime = _normalize_mime(content_type) or "text/html"
         is_pdf = mime in PDF_CONTENT_TYPES
-        return FetchedPage(
+        fetched = FetchedPage(
             url=url,
             final_url=current_url,
             status_code=response.status_code,
@@ -241,7 +259,11 @@ async def fetch_page(
             content_type=mime,
             content_bytes=response.content if is_pdf else b"",
             last_modified=response.headers.get("last-modified"),
+            from_cache=False,
         )
+        if use_cache:
+            page_cache.set(cache_key, fetched)
+        return fetched
 
     raise httpx.TooManyRedirects(f"Exceeded {MAX_REDIRECTS} redirects")
 
@@ -255,6 +277,7 @@ async def fetch_pages_parallel(
     resolver: ResolverFn | None = None,
     cookie_header: str = "",
     allow_pdf: bool = False,
+    use_cache: bool = True,
 ) -> tuple[list[FetchedPage], list[SkippedURL]]:
     """Fetch candidate URLs in parallel, skipping blocked, unsafe, or timed-out pages."""
     cfg = settings or load_settings()
@@ -269,6 +292,7 @@ async def fetch_pages_parallel(
                 resolver=resolver,
                 cookie_header=cookie_header if len(urls) == 1 else "",
                 allow_pdf=allow_pdf,
+                use_cache=use_cache,
             )
             for url in urls
         ]

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 import httpx
 from pydantic import BaseModel, Field
 
+from app.cache import search_response_cache
 from app.config import Settings, load_settings
 from app.extract import (
     ExtractedDocument,
@@ -39,6 +40,7 @@ from app.search import (
     search_and_fetch,
     search_tavily,
 )
+from app.watch import check_and_update_watch, list_watched_urls
 
 app = FastAPI(
     title="Evidence Search",
@@ -84,6 +86,7 @@ class SearchRequest(BaseModel):
 
     query: str = Field(..., min_length=1, max_length=500)
     role: str = Field(default="", max_length=100)
+    use_cache: bool = True
 
 
 class VerifyRequest(BaseModel):
@@ -108,6 +111,7 @@ class EvidenceResponse(BaseModel):
     locked: bool = False
     source_date: str = "unknown"
     replaced: bool = False
+    cached: bool = False
 
 
 class FindRequest(BaseModel):
@@ -144,6 +148,7 @@ class InspectRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
     query: str = Field(default="", max_length=500)
     cookie: str = Field(default="", max_length=4096)
+    use_cache: bool = True
 
 
 class OutlineSlice(BaseModel):
@@ -166,6 +171,7 @@ class InspectResponse(BaseModel):
     tokens_before: int
     latency_ms: int
     locked: bool = False
+    cached: bool = False
 
 
 class OpenRequest(BaseModel):
@@ -174,6 +180,7 @@ class OpenRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
     slice_id: str = Field(..., min_length=1, max_length=128)
     cookie: str = Field(default="", max_length=4096)
+    use_cache: bool = True
 
 
 class OpenResponse(BaseModel):
@@ -187,6 +194,28 @@ class OpenResponse(BaseModel):
     warnings: list[str]
     tokens_before: int
     tokens_after: int
+    latency_ms: int
+    cached: bool = False
+
+
+class WatchRequest(BaseModel):
+    """Request body for POST /watch."""
+
+    url: str = Field(..., min_length=1, max_length=2048)
+    cookie: str = Field(default="", max_length=4096)
+
+
+class WatchResponse(BaseModel):
+    """Diff report for a watched URL."""
+
+    url: str
+    status: str
+    changed: bool
+    added: list[str]
+    removed: list[str]
+    modified: list[dict[str, str]]
+    warnings: list[str]
+    checked_at: str
     latency_ms: int
 
 
@@ -270,6 +299,17 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     started = time.perf_counter()
     cfg = _get_settings()
     client = _get_http_client()
+
+    cache_key = f"search:{payload.role.strip().lower()}:{payload.query.strip().lower()}"
+    if payload.use_cache:
+        cached_resp = search_response_cache.get(cache_key)
+        if isinstance(cached_resp, EvidenceResponse):
+            return cached_resp.model_copy(
+                update={
+                    "cached": True,
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                }
+            )
 
     expanded_query = expand_query_for_role(payload.query, payload.role)
     try:
@@ -359,7 +399,7 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
     source_date, source_replaced = page_meta_by_url.get(final_url, ("unknown", False))
     tokens_after = estimate_tokens(final_answer) + estimate_tokens(final_passage)
     latency_ms = int((time.perf_counter() - started) * 1000)
-    return EvidenceResponse(
+    resp = EvidenceResponse(
         answer=final_answer,
         passage=final_passage,
         url=final_url,
@@ -370,7 +410,11 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
         latency_ms=latency_ms,
         source_date=source_date,
         replaced=source_replaced,
+        cached=False,
     )
+    if payload.use_cache:
+        search_response_cache.set(cache_key, resp)
+    return resp
 
 
 def _chunk_kind(text: str) -> Literal["section", "table", "chart"]:
@@ -391,7 +435,8 @@ async def _fetch_and_extract_single(
     cfg: Settings,
     client: httpx.AsyncClient | None,
     cookie_header: str = "",
-) -> tuple[str, ExtractedDocument]:
+    use_cache: bool = True,
+) -> tuple[str, ExtractedDocument, bool]:
     """Fetch a single URL safely and extract clean text without hidden/injection content."""
     pages, skipped = await fetch_pages_parallel(
         [url],
@@ -400,6 +445,7 @@ async def _fetch_and_extract_single(
         client=client,
         cookie_header=cookie_header,
         allow_pdf=True,
+        use_cache=use_cache,
     )
     if not pages:
         reason = skipped[0].reason if skipped else "Failed to fetch URL"
@@ -412,7 +458,7 @@ async def _fetch_and_extract_single(
         raise HTTPException(status_code=status_code, detail=reason)
 
     page = pages[0]
-    return page.final_url, extract_fetched_page(page)
+    return page.final_url, extract_fetched_page(page), page.from_cache
 
 
 def _score_find_hit(hit: SearchHit, query: str, role: str, freshness: str) -> tuple[float, FindResultItem]:
@@ -503,7 +549,7 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url_fetched, doc = await _fetch_and_extract_single(
+    final_url_fetched, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=True,
         cfg=cfg,
@@ -562,6 +608,7 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
         latency_ms=latency_ms,
         source_date=doc.published_date or "unknown",
         replaced=doc.is_replaced,
+        cached=from_cache,
     )
 
 
@@ -614,12 +661,13 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc = await _fetch_and_extract_single(
+    final_url, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=False,
         cfg=cfg,
         client=client,
         cookie_header=payload.cookie,
+        use_cache=payload.use_cache,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -649,6 +697,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
         tokens_before=tokens_before,
         latency_ms=latency_ms,
         locked=doc.is_locked,
+        cached=from_cache,
     )
 
 
@@ -659,12 +708,13 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse:
     cfg = _get_settings()
     client = _get_http_client()
 
-    final_url, doc = await _fetch_and_extract_single(
+    final_url, doc, from_cache = await _fetch_and_extract_single(
         payload.url,
         allow_test_injection=False,
         cfg=cfg,
         client=client,
         cookie_header=payload.cookie,
+        use_cache=payload.use_cache,
     )
     tokens_before = estimate_tokens(doc.clean_text)
     page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
@@ -686,4 +736,45 @@ async def open_endpoint(payload: OpenRequest) -> OpenResponse:
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         latency_ms=latency_ms,
+        cached=from_cache,
     )
+
+
+@app.post("/watch", response_model=WatchResponse)
+async def watch_endpoint(payload: WatchRequest) -> WatchResponse:
+    """Track a public URL and report added, removed, or modified sections since last check."""
+    started = time.perf_counter()
+    cfg = _get_settings()
+    client = _get_http_client()
+
+    # Always bypass page cache so watched pages check the live source for changes.
+    final_url, doc, _ = await _fetch_and_extract_single(
+        payload.url,
+        allow_test_injection=False,
+        cfg=cfg,
+        client=client,
+        cookie_header=payload.cookie,
+        use_cache=False,
+    )
+    page_input = PageInput(url=final_url, title=doc.title, clean_text=doc.clean_text)
+    chunks = chunk_by_heading(page_input)
+    diff = check_and_update_watch(final_url, doc.clean_text, chunks)
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    return WatchResponse(
+        url=diff.url,
+        status=diff.status,
+        changed=diff.changed,
+        added=diff.added,
+        removed=diff.removed,
+        modified=diff.modified,
+        warnings=list(dict.fromkeys(doc.warnings)),
+        checked_at=diff.checked_at,
+        latency_ms=latency_ms,
+    )
+
+
+@app.get("/watch")
+def list_watches() -> dict[str, list[dict[str, str]]]:
+    """List currently watched URLs and their last checked hashes."""
+    return {"watched": list_watched_urls()}
