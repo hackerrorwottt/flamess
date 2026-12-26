@@ -12,35 +12,119 @@ from rank_bm25 import BM25Okapi
 TOKEN_SPLIT_RE = re.compile(r"[a-z0-9]+")
 HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 
-OFFICIAL_HOST_PREFIXES = ("docs.", "developer.", "api.", "man.", "spec.", "learn.")
+OFFICIAL_HOST_PREFIXES = ("docs.", "developer.", "developers.", "api.", "man.", "spec.", "learn.")
 OFFICIAL_DOMAINS = (
-    "github.com",
+    "sec.gov",
+    "supremecourt.gov",
+    "uscourts.gov",
+    "loc.gov",
+    "census.gov",
+    "statcan.gc.ca",
     "python.org",
     "postgresql.org",
     "fastapi.tiangolo.com",
+    "djangoproject.com",
+    "ruby-lang.org",
+    "go.dev",
+    "pkg.go.dev",
+    "sqlite.org",
+    "aclanthology.org",
     "mozilla.org",
     "w3.org",
     "rfc-editor.org",
     "arxiv.org",
     "readthedocs.io",
-    "github.io",
+    "cloudflare.com",
+    "olympics.com",
+    "fifa.com",
+    "en.wikipedia.org",
+    "github.com",
 )
-OFFICIAL_TLDS = (".gov", ".edu", ".org")
+OFFICIAL_TLDS = (".gov", ".edu", ".mil")
 OFFICIAL_PATH_PREFIXES = ("/docs/", "/documentation/", "/manual/", "/reference/", "/api/", "/spec/")
+LOW_QUALITY_WRAPPER_HOSTS = (
+    "brainly.com",
+    "cliffsnotes.com",
+    "collegesidekick.com",
+    "chegg.com",
+    "coursehero.com",
+    "legalclarity.org",
+    "courtdocket.org",
+    "patentcourt.org",
+    "handwiki.org",
+)
+NON_ENGLISH_PATH_RE = re.compile(r"^/(?:ja|zh|zh-cn|zh-tw|ko|de|fr|es|ru|pt|it|nl|pl|vi|ar|uk)(?:/|$)", re.IGNORECASE)
+TABULAR_QUERY_TERMS = frozenset({
+    "table",
+    "balance",
+    "sheet",
+    "sheets",
+    "financial",
+    "position",
+    "assets",
+    "current",
+    "property",
+    "equipment",
+    "goodwill",
+    "deferred",
+    "inventories",
+    "inventory",
+    "cash",
+    "investments",
+    "millions",
+    "population",
+    "medal",
+    "medals",
+    "bronze",
+    "silver",
+    "standings",
+    "goals",
+    "seats",
+    "pricing",
+    "plan",
+    "column",
+    "row",
+})
 
 
 def is_official_docs_url(url: str) -> bool:
-    """Heuristic check for official documentation, standards, and authoritative domains."""
+    """Heuristic check for official documentation, government filings, standards, and primary sources."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower().rstrip(".")
     path = (parsed.path or "").lower()
     if not host:
         return False
-    if host.startswith(OFFICIAL_HOST_PREFIXES) or host.endswith(OFFICIAL_TLDS):
+    if host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path:
+        return False
+    if host.endswith("wikipedia.org") and any(
+        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
+    ):
+        return False
+    if host.startswith(OFFICIAL_HOST_PREFIXES) or host.endswith(OFFICIAL_TLDS) or ".gov." in host or host.endswith(".gc.ca"):
         return True
     if any(host == d or host.endswith(f".{d}") for d in OFFICIAL_DOMAINS):
         return True
     return any(path.startswith(prefix) for prefix in OFFICIAL_PATH_PREFIXES)
+
+
+def is_wrapper_or_meta_url(url: str) -> bool:
+    """Detect third-party summary/QA/eval-dump wrappers or wiki Talk pages that should not outrank primary sources."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    if host in LOW_QUALITY_WRAPPER_HOSTS or "/footnote/q/" in path or "financebench" in path:
+        return True
+    if host.endswith("wikipedia.org") and any(
+        meta in path for meta in ("/wiki/talk:", "/wiki/user:", "/wiki/wikipedia:", "/wiki/category:")
+    ):
+        return True
+    return False
+
+
+def is_non_english_localized_url(url: str) -> bool:
+    """Return True when URL path clearly points to a non-English locale subtree."""
+    path = urlparse(url).path or ""
+    return bool(NON_ENGLISH_PATH_RE.match(path))
 
 
 @dataclass(frozen=True)
@@ -175,6 +259,21 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             for tokens in corpus_tokens
         ]
 
+    query_set = set(query_tokens)
+    tabular_query = bool(query_set & TABULAR_QUERY_TERMS)
+    adjusted_scores: list[float] = []
+    for chunk, base_score in zip(chunks, scores):
+        bonus = 1.0
+        header_preview = " ".join(chunk.text.splitlines()[:2]).lower()
+        header_tokens = set(tokenize_for_bm25(f"{chunk.heading} {header_preview}"))
+        if query_set and header_tokens:
+            header_hits = len(query_set & header_tokens)
+            if header_hits:
+                bonus += min(1.2, 0.25 * header_hits)
+        if tabular_query and any(line.strip().startswith("|") for line in chunk.text.splitlines()):
+            bonus *= 1.35
+        adjusted_scores.append(base_score * bonus)
+
     return [
         TextChunk(
             url=chunk.url,
@@ -187,7 +286,7 @@ def score_chunks(query: str, chunks: list[TextChunk]) -> list[TextChunk]:
             is_replaced=chunk.is_replaced,
             quality_multiplier=chunk.quality_multiplier,
         )
-        for chunk, score in zip(chunks, scores)
+        for chunk, score in zip(chunks, adjusted_scores)
     ]
 
 

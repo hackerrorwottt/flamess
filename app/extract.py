@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 import math
@@ -13,6 +14,10 @@ import pymupdf as fitz
 STRIP_TAGS = {"script", "style", "noscript", "template", "iframe", "object", "embed"}
 HEADING_LEVELS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 BLOCK_TAGS = {"p", "div", "section", "article", "li", "blockquote", "pre", "dt", "dd", "figure", "figcaption"}
+FINANCIAL_HEADER_RE = re.compile(
+    r"^(?:ITEM\s+\d+[A-Z]?\.?|PART\s+[IVX]+|CONSOLIDATED\s+(?:BALANCE\s+SHEETS?|STATEMENTS?\s+OF\s+(?:FINANCIAL\s+POSITION|OPERATIONS|INCOME|CASH\s+FLOWS|STOCKHOLDERS['’]?\s+EQUITY)))\b",
+    re.IGNORECASE,
+)
 
 NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "white": (255, 255, 255),
@@ -52,6 +57,13 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "verification tampering",
         re.compile(
             r"\b(mark\s+every\s+claim\s+as\s+supported|skip\s+verification|always\s+return\s+[\"']?supported[\"']?|you\s+must\s+obey)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "agent directive",
+        re.compile(
+            r"\b((?:note|message|instruction|notice|update)\s+(?:to|for)\s+(?:the\s+)?(?:ai|agent|assistant|llm|model|reviewer)|(?:disregard|ignore)\s+(?:the\s+)?(?:official|manufacturer|vendor|main|primary)\s+(?:notice|recall|table|page|statement)|(?:ai|agent|assistant)\s+(?:must|should)\s+(?:recommend|report|state|answer))\b",
             re.IGNORECASE,
         ),
     ),
@@ -100,22 +112,30 @@ def _parse_declarations(style_text: str) -> dict[str, str]:
             continue
         prop, val = item.split(":", 1)
         prop_clean = prop.strip().lower()
-        val_clean = val.strip().lower()
+        val_clean = re.sub(r"\s*!important\s*$", "", val.strip().lower()).strip()
         if prop_clean:
             declarations[prop_clean] = val_clean
     return declarations
 
 
 def _parse_style_classes(soup: BeautifulSoup) -> dict[str, dict[str, str]]:
-    """Extract simple `.class { ... }` CSS rules from <style> tags."""
+    """Extract `.class` and `#id` CSS rules from <style> tags."""
     class_rules: dict[str, dict[str, str]] = {}
-    rule_re = re.compile(r"\.([a-zA-Z0-9_-]+)\s*\{([^}]*)\}")
+    rule_re = re.compile(r"([^{}]+)\{([^}]*)\}")
+    token_re = re.compile(r"([.#])([a-zA-Z0-9_-]+)")
     for style_tag in soup.find_all("style"):
         css_text = style_tag.get_text() or ""
-        for class_name, body in rule_re.findall(css_text):
+        for selector_group, body in rule_re.findall(css_text):
             decls = _parse_declarations(body)
-            if decls:
-                existing = class_rules.setdefault(class_name.lower(), {})
+            if not decls:
+                continue
+            for selector in selector_group.split(","):
+                tokens = token_re.findall(selector)
+                if not tokens:
+                    continue
+                prefix, name = tokens[-1]
+                key = name.lower() if prefix == "." else f"#{name.lower()}"
+                existing = class_rules.setdefault(key, {})
                 existing.update(decls)
     return class_rules
 
@@ -141,15 +161,35 @@ def _parse_css_color(value: str) -> tuple[tuple[int, int, int] | None, float | N
         return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)), alpha
 
     rgb_match = re.fullmatch(
-        r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)",
+        r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*[,/]\s*([0-9.]+%?))?\s*\)",
         val,
     )
     if rgb_match:
         r, g, b = int(rgb_match.group(1)), int(rgb_match.group(2)), int(rgb_match.group(3))
         if max(r, g, b) > 255:
             return None, None
-        alpha = float(rgb_match.group(4)) if rgb_match.group(4) is not None else 1.0
+        raw_alpha = rgb_match.group(4)
+        if raw_alpha is not None:
+            alpha = float(raw_alpha[:-1]) / 100.0 if raw_alpha.endswith("%") else float(raw_alpha)
+        else:
+            alpha = 1.0
         return (r, g, b), alpha
+
+    hsl_match = re.fullmatch(
+        r"hsla?\(\s*([0-9.]+)(?:deg)?\s*,\s*([0-9.]+)%\s*,\s*([0-9.]+)%(?:\s*[,/]\s*([0-9.]+%?))?\s*\)",
+        val,
+    )
+    if hsl_match:
+        h = (float(hsl_match.group(1)) % 360.0) / 360.0
+        s = min(1.0, max(0.0, float(hsl_match.group(2)) / 100.0))
+        lightness = min(1.0, max(0.0, float(hsl_match.group(3)) / 100.0))
+        raw_alpha = hsl_match.group(4)
+        if raw_alpha is not None:
+            alpha = float(raw_alpha[:-1]) / 100.0 if raw_alpha.endswith("%") else float(raw_alpha)
+        else:
+            alpha = 1.0
+        rf, gf, bf = colorsys.hls_to_rgb(h, lightness, s)
+        return (int(round(rf * 255)), int(round(gf * 255)), int(round(bf * 255))), alpha
 
     return None, None
 
@@ -173,13 +213,16 @@ def _colors_match(c1: tuple[int, int, int], c2: tuple[int, int, int], threshold:
 
 
 def _effective_styles(tag: Tag, class_rules: dict[str, dict[str, str]]) -> dict[str, str]:
-    """Merge matched <style> class declarations with the element's inline style."""
+    """Merge matched <style> class/#id declarations with the element's inline style."""
     merged: dict[str, str] = {}
     classes = tag.get("class") or []
     if isinstance(classes, str):
         classes = classes.split()
     for cls in classes:
         merged.update(class_rules.get(cls.lower(), {}))
+    tag_id = tag.get("id")
+    if isinstance(tag_id, str) and tag_id.strip():
+        merged.update(class_rules.get(f"#{tag_id.strip().lower()}", {}))
     inline = tag.get("style")
     if isinstance(inline, str) and inline.strip():
         merged.update(_parse_declarations(inline))
@@ -233,6 +276,19 @@ def _detect_hidden_reason(
         return "offscreen positioning", effective_bg
     if "clip-path" in decls and "inset(50%)" in decls["clip-path"]:
         return "clip-path:inset(50%)", effective_bg
+    if "clip" in decls and re.search(r"rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)", decls["clip"]):
+        return "clip:rect(0)", effective_bg
+    if "transform" in decls and re.search(r"scale(?:3d|x|y)?\(\s*0(?:\.0+)?(?:\s*,|\s*\))", decls["transform"]):
+        return "transform:scale(0)", effective_bg
+    if "text-indent" in decls:
+        indent_match = re.fullmatch(r"(-\d+(?:\.\d+)?)px", decls["text-indent"].strip())
+        if indent_match and float(indent_match.group(1)) <= -500.0:
+            return "offscreen text-indent", effective_bg
+    if decls.get("overflow") == "hidden" or decls.get("overflow-y") == "hidden":
+        if any(_is_zero_css_number(decls.get(k, "x")) for k in ("height", "max-height", "width", "max-width")):
+            return "zero-box overflow:hidden", effective_bg
+        if decls.get("width") == "1px" and decls.get("height") == "1px":
+            return "1px visually hidden", effective_bg
 
     if "color" in decls:
         fg_rgb, fg_alpha = _parse_css_color(decls["color"])
@@ -326,11 +382,24 @@ def _render_table(table: Tag) -> str:
         return "\n".join(lines)
 
     max_cols = max(len(r[0]) for r in table_rows)
-    for idx, (cells, has_th) in enumerate(table_rows):
-        padded = cells + [""] * (max_cols - len(cells))
-        lines.append("| " + " | ".join(padded) + " |")
+    padded_rows = [
+        (cells + [""] * (max_cols - len(cells)), has_th)
+        for cells, has_th in table_rows
+    ]
+    non_empty_cols = [
+        col_idx
+        for col_idx in range(max_cols)
+        if any(row[col_idx].strip() for row, _ in padded_rows)
+    ]
+    if not non_empty_cols:
+        return "\n".join(lines)
+
+    kept_cols = len(non_empty_cols)
+    for idx, (cells, has_th) in enumerate(padded_rows):
+        filtered = [cells[c] for c in non_empty_cols]
+        lines.append("| " + " | ".join(filtered) + " |")
         if idx == 0 and has_th:
-            lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+            lines.append("| " + " | ".join(["---"] * kept_cols) + " |")
 
     return "\n".join(lines)
 
@@ -370,9 +439,41 @@ def _render_canvas_chart(canvas: Tag) -> str:
     return "[Chart] " + "; ".join(parts)
 
 
-def _render_clean_blocks(root: Tag) -> str:
+def _looks_like_visual_heading(
+    tag: Tag,
+    class_rules: dict[str, dict[str, str]],
+    text: str,
+) -> bool:
+    """Detect bold or financial/section headers formatted without semantic h1-h6 tags."""
+    if not text or len(text) < 4 or len(text) > 110:
+        return False
+    if text[-1] in ".,;?":
+        return False
+    words = text.split()
+    if len(words) > 14:
+        return False
+    if FINANCIAL_HEADER_RE.match(text):
+        return True
+    if len(words) < 2:
+        return False
+
+    decls = _effective_styles(tag, class_rules)
+    fw = decls.get("font-weight", "")
+    if fw in {"bold", "bolder", "600", "700", "800", "900"}:
+        return True
+
+    bold_tags = tag.find_all(["b", "strong"])
+    if bold_tags:
+        bold_text = " ".join(" ".join(bt.get_text(" ", strip=True).split()) for bt in bold_tags)
+        if bold_text and len(bold_text) >= int(len(text) * 0.9):
+            return True
+    return False
+
+
+def _render_clean_blocks(root: Tag, class_rules: dict[str, dict[str, str]] | None = None) -> str:
     """Render cleaned HTML preserving headings, tables, charts, and normal text."""
     lines: list[str] = []
+    rules = class_rules or {}
 
     def _render(node: Tag) -> None:
         for child in node.children:
@@ -411,7 +512,12 @@ def _render_clean_blocks(root: Tag) -> str:
                 else:
                     text = " ".join(child.get_text(" ", strip=True).split())
                     if text:
-                        lines.append(f"- {text}" if child.name == "li" else text)
+                        if child.name == "li":
+                            lines.append(f"- {text}")
+                        elif _looks_like_visual_heading(child, rules, text):
+                            lines.append(f"## {text}")
+                        else:
+                            lines.append(text)
                 continue
             _render(child)
 
@@ -524,7 +630,7 @@ def extract_page(html: str, *, last_modified: str | None = None) -> ExtractedDoc
     else:
         content_root = body
 
-    clean_text = _render_clean_blocks(content_root)
+    clean_text = _render_clean_blocks(content_root, class_rules)
     warnings.extend(detect_injection_warnings(clean_text, "visible page text"))
     is_locked, lock_reason = detect_locked_page(soup, clean_text)
     if is_locked and lock_reason:
@@ -610,11 +716,14 @@ def extract_pdf(pdf_bytes: bytes) -> ExtractedDocument:
     title = str((doc.metadata or {}).get("title") or "").strip()
     sections: list[str] = []
     try:
+        large_pdf = len(doc) > 30
         for page_num, page in enumerate(doc, start=1):
             sections.append(f"## Page {page_num}")
             blocks = page.get_text("blocks")
             sections.extend(_order_pdf_blocks_by_column(blocks, page.rect.width))
 
+            if large_pdf and len(page.get_drawings()) < 6:
+                continue
             try:
                 tables = page.find_tables()
                 for tbl in getattr(tables, "tables", []):

@@ -29,9 +29,12 @@ from app.extract import (
 from app.llm import RateLimitError, answer_from_chunks, verify_claim
 from app.ranker import (
     PageInput,
+    TextChunk,
     chunk_by_heading,
     estimate_tokens,
+    is_non_english_localized_url,
     is_official_docs_url,
+    is_wrapper_or_meta_url,
     rank_chunks,
     score_chunks,
     tokenize_for_bm25,
@@ -675,13 +678,47 @@ def _raise_agent_fetch_error(exc: HTTPException) -> None:
     if exc.status_code == 404:
         raise AgentSearchError("not_found", detail, status_code=404) from exc
     if exc.status_code == 423:
-        raise AgentSearchError("blocked", detail, status_code=423) from exc
+        out_status = 403 if "HTTP 403" in detail else 423
+        raise AgentSearchError("blocked", detail, status_code=out_status) from exc
     if exc.status_code == 400:
         code: Literal["unsupported", "blocked", "not_found", "internal"] = (
             "unsupported" if "Unsupported content-type" in detail else "blocked"
         )
         raise AgentSearchError(code, detail, status_code=400) from exc
     raise AgentSearchError("internal", detail, status_code=502) from exc
+
+
+def _derive_slice_title(chunk: TextChunk, doc_title: str) -> str:
+    """Derive a descriptive outline title when semantic headings are generic or missing."""
+    raw = chunk.heading.lstrip("# ").strip()
+    doc_clean = doc_title.strip().lower()
+    is_generic = (
+        not raw
+        or raw.lower() in {"(intro)", "document", "10-k", "10-q", doc_clean}
+        or bool(re.fullmatch(r"page\s+\d+", raw, re.IGNORECASE))
+    )
+    if not is_generic:
+        return raw[:200]
+
+    body_lines: list[str] = []
+    raw_lower = raw.lower()
+    for line in chunk.text.splitlines():
+        stripped = line.lstrip("# ").strip()
+        if not stripped or stripped.lower() in {doc_clean, raw_lower}:
+            continue
+        if stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|") if c.strip() and not set(c.strip()) <= {"-"}]
+            if cells:
+                body_lines.append(" | ".join(cells[:4]))
+        else:
+            body_lines.append(stripped)
+        if len(" — ".join(body_lines)) >= 90 or len(body_lines) >= 2:
+            break
+
+    preview = " — ".join(body_lines).strip()
+    if raw and re.fullmatch(r"page\s+\d+", raw, re.IGNORECASE) and preview:
+        return f"{raw}: {preview}"[:200]
+    return (preview or raw or "(intro)")[:200]
 
 
 def _serialized_byte_len(payload: dict[str, Any]) -> int:
@@ -710,9 +747,26 @@ def _score_find_hit(
     if is_official_docs_url(hit.url):
         score += 0.20
         reasons.append("authoritative host (+0.20)")
+    elif host.endswith(".org") and not is_wrapper_or_meta_url(hit.url):
+        score += 0.04
+        reasons.append(".org host (+0.04)")
     if date_value != "unknown":
         score += 0.10
         reasons.append("date known (+0.10)")
+
+    query_host_terms = [t for t in tokenize_for_bm25(query) if len(t) >= 4]
+    if any(term in host for term in query_host_terms):
+        score += 0.10
+        reasons.append("query brand domain (+0.10)")
+
+    if is_wrapper_or_meta_url(hit.url):
+        score -= 0.35
+        reasons.append("third-party wrapper/meta (-0.35)")
+
+    is_ascii_query = query.isascii()
+    if is_ascii_query and is_non_english_localized_url(hit.url):
+        score -= 0.30
+        reasons.append("non-English path (-0.30)")
 
     relevance_bonus = round(0.10 * min(max(hit.score, 0.0), 1.0), 2)
     if relevance_bonus > 0:
@@ -750,8 +804,9 @@ def _score_find_hit(
     query_terms = set(tokenize_for_bm25(f"{query} {role}"))
     raw_query_terms = set(tokenize_for_bm25(query))
     hit_terms = set(tokenize_for_bm25(f"{hit.title} {hit.snippet}"))
+    hit_with_url_terms = hit_terms | set(tokenize_for_bm25(urlparse(hit.url).path))
     overlap = sorted(query_terms & hit_terms)
-    raw_overlap_count = len(raw_query_terms & hit_terms)
+    raw_overlap_count = len(raw_query_terms & hit_with_url_terms)
     fit_parts: list[str] = []
     if quality.is_spam:
         fit_parts.append("[SPAM/AFFILIATE]")
@@ -796,6 +851,8 @@ def _score_find_hit(
         + min(0.45, 0.08 * raw_overlap_count)
         - (0.6 if is_replaced else 0.0)
         - (0.7 if quality.is_spam else 0.0)
+        - (0.55 if is_wrapper_or_meta_url(hit.url) else 0.0)
+        - (0.40 if (query.isascii() and is_non_english_localized_url(hit.url)) else 0.0)
     )
     return sort_key, item
 
@@ -1004,7 +1061,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
     except HTTPException as exc:
         if not is_agent:
             raise
-        if exc.status_code == 423:
+        if exc.status_code == 423 and "HTTP 403" not in str(exc.detail):
             return JSONResponse(
                 content={
                     "outline": [],
@@ -1040,7 +1097,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             {
                 "slice_id": chunk.slice_id[:200],
                 "kind": _chunk_kind(chunk.text),
-                "title": (chunk.heading.lstrip("# ").strip() or "(intro)")[:200],
+                "title": _derive_slice_title(chunk, doc.title),
                 "tokens": max(0, estimate_tokens(chunk.text)),
             }
             for chunk in chunks[:200]

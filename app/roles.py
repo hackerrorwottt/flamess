@@ -19,7 +19,7 @@ class RoleProfile:
 ROLE_PROFILES: dict[str, RoleProfile] = {
     "sales": RoleProfile(
         name="sales",
-        query_terms="pricing plans cost per seat enterprise billing",
+        query_terms="pricing plans cost per seat",
         positive_terms=(
             "pricing",
             "price",
@@ -40,9 +40,14 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
     ),
     "security": RoleProfile(
         name="security",
-        query_terms="security breach CVE vulnerability SOC2 compliance",
+        query_terms="security isolation architecture",
         positive_terms=(
             "security",
+            "isolation",
+            "isolate",
+            "isolates",
+            "v8",
+            "sandbox",
             "breach",
             "breaches",
             "vulnerability",
@@ -59,17 +64,19 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
             "disclosure",
             "audit",
         ),
-        url_hints=("/security", "/trust", "/compliance", "/advisories", "nvd.nist.gov", "cve"),
+        url_hints=("/security", "/trust", "/compliance", "/advisories", "/reference/security", "nvd.nist.gov", "cve"),
     ),
     "engineering": RoleProfile(
         name="engineering",
-        query_terms="API documentation rate limits SDK reference",
+        query_terms="documentation limits reference",
         positive_terms=(
             "api",
             "rate limit",
             "rate limits",
             "requests per",
             "quota",
+            "memory",
+            "cpu",
             "endpoint",
             "endpoints",
             "sdk",
@@ -79,13 +86,14 @@ ROLE_PROFILES: dict[str, RoleProfile] = {
             "authentication",
             "developer",
             "latency",
+            "limits",
             "http",
         ),
-        url_hints=("/docs", "/api", "/developer", "/reference", "docs.", "developer."),
+        url_hints=("/docs", "/api", "/developer", "/reference", "/limits", "docs.", "developer.", "developers."),
     ),
     "finance": RoleProfile(
         name="finance",
-        query_terms="pricing cost charge monthly requests billing fee plan",
+        query_terms="pricing cost",
         positive_terms=(
             "pricing",
             "cost",

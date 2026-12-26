@@ -23,7 +23,7 @@ MAX_REDIRECTS = 5
 ALLOWED_SCHEMES = {"http", "https"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".arpa")
-ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+ALLOWED_CONTENT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "text/csv", "text/markdown")
 PDF_CONTENT_TYPES = ("application/pdf",)
 
 ResolverFn = Callable[[str, int | None], Awaitable[list[str]]]
@@ -219,7 +219,11 @@ async def fetch_page(
 
     for _ in range(MAX_REDIRECTS + 1):
         current_host = (urlparse(current_url).hostname or "").rstrip(".").lower()
-        headers = {"User-Agent": USER_AGENT}
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,*/*;q=0.7",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
         # Never forward cookies to a different domain, including across redirects.
         if effective_cookie and current_host == expected_cookie_host:
             headers["Cookie"] = effective_cookie
@@ -318,7 +322,8 @@ async def fetch_pages_parallel(
     if client is not None:
         return await _run_with_client(client)
 
-    timeout = httpx.Timeout(cfg.request_timeout_seconds)
+    read_timeout = max(cfg.request_timeout_seconds, 14.0) if len(urls) == 1 else cfg.request_timeout_seconds
+    timeout = httpx.Timeout(read_timeout, connect=min(6.0, read_timeout))
     async with httpx.AsyncClient(timeout=timeout) as owned_client:
         return await _run_with_client(owned_client)
 
