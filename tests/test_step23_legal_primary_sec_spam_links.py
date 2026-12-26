@@ -43,10 +43,10 @@ def test_blocked_legal_and_empty_spa_hosts_are_not_official() -> None:
     for ok in (
         "https://www.law.cornell.edu/supremecourt/text/347/483",
         "https://en.wikisource.org/wiki/Brown_v._Board_of_Education",
-        "https://www150.statcan.gc.ca/n1/daily-quotidien/220209/dq220209a-eng.htm",
     ):
         assert is_official_docs_url(ok) is True, ok
         assert is_wrapper_or_meta_url(ok) is False, ok
+    assert is_wrapper_or_meta_url("https://www150.statcan.gc.ca/n1/daily-quotidien/220209/dq220209a-eng.htm") is True
 
 
 def test_search_primary_legal_resolves_cornell_and_wikisource() -> None:

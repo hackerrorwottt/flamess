@@ -65,27 +65,50 @@ AGENT_SEARCH_CONTRACT = "agent-search/1"
 FIND_INSPECT_MAX_BYTES = 65_536
 OPEN_MAX_BYTES = 262_144
 AGENT_FIND_MAX_RESULTS = 10
-AGENT_INSPECT_MAX_SLICES = 15
+AGENT_INSPECT_MAX_SLICES = 10
 AGENT_INSPECT_LARGE_DOC_MAX_SLICES = 20
 _logger = logging.getLogger("uvicorn.error")
 
 
 def _compact_agent_open_content(text: str) -> str:
-    """Compact Markdown table padding on large tables in agent-search/1 /open replies without dropping data."""
+    """Compact large Markdown tables in agent-search/1 /open replies without dropping any data or header."""
     if len(text) < 1200:
         return text
+    raw_lines = text.splitlines()
+    # Group contiguous table lines so we can safely drop columns that are empty across every row.
     out_lines: list[str] = []
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("|") and s.endswith("|"):
-            cells = [c.strip() for c in s.strip("|").split("|")]
-            # Drop pure separator lines (| --- | --- |) in compact wire format.
-            if cells and all(set(c) <= {"-", ":"} for c in cells if c):
-                continue
-            out_lines.append("|" + "|".join(cells) + "|")
-        else:
-            out_lines.append(line)
-    return "\n".join(out_lines)
+    i = 0
+    while i < len(raw_lines):
+        s = raw_lines[i].strip()
+        if not (s.startswith("|") and s.endswith("|")):
+            out_lines.append(raw_lines[i])
+            i += 1
+            continue
+        tbl_rows: list[tuple[list[str], bool]] = []
+        while i < len(raw_lines):
+            rs = raw_lines[i].strip()
+            if not (rs.startswith("|") and rs.endswith("|")):
+                break
+            cells = [c.strip() for c in rs.strip("|").split("|")]
+            is_sep = bool(cells) and all(set(c) <= {"-", ":"} for c in cells if c)
+            tbl_rows.append((cells, is_sep))
+            i += 1
+        max_cols = max((len(c) for c, _ in tbl_rows), default=0)
+        padded = [(c + [""] * (max_cols - len(c)), is_sep) for c, is_sep in tbl_rows]
+        keep_cols = [
+            col
+            for col in range(max_cols)
+            if any(row[col] for row, is_sep in padded if not is_sep)
+        ]
+        if not keep_cols:
+            keep_cols = list(range(max_cols))
+        for row, is_sep in padded:
+            if is_sep:
+                # Keep one compact separator line so Markdown table headers remain unambiguous for LLMs.
+                out_lines.append("|" + "|".join("---" for _ in keep_cols) + "|")
+            else:
+                out_lines.append("|" + "|".join(row[col] for col in keep_cols) + "|")
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines))
 
 app = FastAPI(
     title="Evidence Search",
@@ -1321,7 +1344,7 @@ async def find_endpoint(payload: FindRequest) -> FindResponse | JSONResponse:
                 "title": item.title[:52],
                 "date": _strict_iso_date(item.date),
                 "trust": item.trust_score,
-                "why": item.why_it_fits[:24],
+                "why": item.why_it_fits[:16],
             }
             for item in final_items[:limit]
         ]
@@ -1404,6 +1427,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
             )
 
         slice_cap = AGENT_INSPECT_LARGE_DOC_MAX_SLICES if len(chunks) >= 80 else AGENT_INSPECT_MAX_SLICES
+        title_cap = 68 if len(chunks) >= 80 else 52
         top_chunks = chunks[:slice_cap]
         heading_counts: dict[str, int] = {}
         for chunk in top_chunks:
@@ -1436,7 +1460,7 @@ async def inspect_endpoint(payload: InspectRequest) -> InspectResponse | JSONRes
                             heading_counts.get(h_low, 0) >= 3
                             and not bool(re.fullmatch(r"page\s+\d+", h_low))
                         ),
-                        max_len=68,
+                        max_len=title_cap,
                         kind=c_kind,
                     ),
                     "tokens": max(0, estimate_tokens(chunk.text)),

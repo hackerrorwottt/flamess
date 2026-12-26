@@ -291,7 +291,7 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert results[-1]["url"] == "https://sqlite.org/releaselog/3_0_5.html"
                 for item in results:
                     assert len(item["title"]) <= 52
-                    assert len(item["why"]) <= 24
+                    assert len(item["why"]) <= 16
 
                 insp = client.post(
                     "/inspect",
@@ -300,9 +300,9 @@ def test_proportional_recency_minor_series_and_tighter_budgets(monkeypatch: pyte
                 assert insp.status_code == 200
                 outline = insp.json()["outline"]
                 assert len(outline) <= AGENT_INSPECT_MAX_SLICES
-                assert AGENT_INSPECT_MAX_SLICES == 15
+                assert AGENT_INSPECT_MAX_SLICES == 10
                 for sl in outline:
-                    assert len(sl["title"]) <= 68
+                    assert len(sl["title"]) <= 52
 
     asyncio.run(run())
     app.state.http_client = None
