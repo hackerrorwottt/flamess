@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 import re
@@ -13,7 +14,12 @@ from app.config import Settings, load_settings
 from app.ranker import TextChunk, is_official_docs_url, sentence_exists_in_chunks
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+RETRY_DELAYS_SECONDS = (1.5, 3.0)
 Verdict = Literal["supported", "partly supported", "unsupported"]
+
+
+class RateLimitError(RuntimeError):
+    """Raised when Gemini continues returning HTTP 429 after retries."""
 
 UNTRUSTED_SYSTEM_PROMPT = (
     "You are a strict evidence-grounded assistant. "
@@ -86,18 +92,38 @@ async def _call_gemini_json(
     }
     headers = {"x-goog-api-key": settings.llm_api_key}
 
+    def _retry_delay(response: httpx.Response, default_delay: float) -> float:
+        raw_after = (response.headers.get("retry-after") or "").strip()
+        try:
+            parsed = float(raw_after)
+            if 0 < parsed <= 10.0:
+                return max(default_delay, parsed)
+        except ValueError:
+            pass
+        return default_delay
+
     async def _post(active_client: httpx.AsyncClient) -> dict:
-        response = await active_client.post(endpoint, json=payload, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise RuntimeError("Gemini returned no candidates")
-        parts = candidates[0].get("content", {}).get("parts") or []
-        text = "".join(part.get("text", "") for part in parts)
-        if not text.strip():
-            raise RuntimeError("Gemini returned an empty response")
-        return _extract_json_object(text)
+        for attempt in range(len(RETRY_DELAYS_SECONDS) + 1):
+            response = await active_client.post(endpoint, json=payload, headers=headers)
+            if response.status_code == 429:
+                if attempt < len(RETRY_DELAYS_SECONDS):
+                    delay = _retry_delay(response, RETRY_DELAYS_SECONDS[attempt])
+                    await asyncio.sleep(delay)
+                    continue
+                raise RateLimitError("Rate limited, try again.")
+
+            response.raise_for_status()
+            data = response.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise RuntimeError("Gemini returned no candidates")
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(part.get("text", "") for part in parts)
+            if not text.strip():
+                raise RuntimeError("Gemini returned an empty response")
+            return _extract_json_object(text)
+
+        raise RateLimitError("Rate limited, try again.")
 
     if client is not None:
         return await _post(client)

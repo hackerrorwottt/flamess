@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, load_settings
 from app.extract import ExtractedDocument, detect_injection_warnings, extract_page
-from app.llm import answer_from_chunks, verify_claim
+from app.llm import RateLimitError, answer_from_chunks, verify_claim
 from app.ranker import (
     PageInput,
     chunk_by_heading,
@@ -275,6 +275,8 @@ async def search_endpoint(payload: SearchRequest) -> EvidenceResponse:
                 final_answer = draft.answer
                 final_passage = verification.passage
                 final_url = verification.url
+    except RateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -404,6 +406,8 @@ async def verify_endpoint(payload: VerifyRequest) -> EvidenceResponse:
 
     try:
         verification = await verify_claim(payload.claim, top_chunks, settings=cfg, client=client)
+    except RateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
